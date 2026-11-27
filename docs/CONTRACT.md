@@ -1,0 +1,124 @@
+# osdiag 模块契约与验收规范（Day 2 – W3）
+
+> 本文档锁定 `internal/diagnose`、`internal/collect`、`labs/` 与单页 HTML 的共享契约。所有实现与离线回放均以此为准。
+
+---
+
+## 1. 单一事实来源 JSON 契约（`internal/diagnose`）
+
+实时采集与离线回放共用唯一纯函数 `Decide(Facts) Report`：
+- `Facts`：一次判定所需的全部原始窗口、基线、证据与质量数据。
+- `Report`：在 `Facts` 之上附加确定性归因结果；Markdown 报告与内嵌 HTML 均只从 `Report` 渲染。
+
+```go
+type Span struct {
+	StartUS int64 `json:"start_us"` // 相对录制起点的单调时钟微秒，区间 [StartUS, EndUS)
+	EndUS   int64 `json:"end_us"`
+}
+
+type Object struct {
+	TGID   *uint32 `json:"tgid,omitempty"`
+	TID    *uint32 `json:"tid,omitempty"`
+	CPU    *uint32 `json:"cpu,omitempty"`    // CPU 0 合法，指针 nil 表示未知
+	Device string  `json:"device,omitempty"` // major:minor
+}
+
+type Evidence struct {
+	ID      string   `json:"id"`
+	Object  Object   `json:"object"`
+	Peer    *Object  `json:"peer,omitempty"` // 已验证的竞争线程或设备
+	Window  Span     `json:"window"`
+	Metric  string   `json:"metric"`
+	Value   int64    `json:"value"`
+	Unit    string   `json:"unit"` // us / count
+	Samples uint32   `json:"samples"`
+	Sources []string `json:"sources"` // 如 sched:sched_switch, block:block_rq_issue, lab:request
+}
+
+type Quality struct {
+	Scope       string   `json:"scope"`        // request, sched, block, reclaim, syscall, futex
+	Status      string   `json:"status"`       // ok, partial, unavailable
+	LostEvents  *uint64  `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
+	MapFull     *uint64  `json:"map_full"`     // 仅计确认因容量满失败的插入
+	MissingPair *uint64  `json:"missing_pair"` // 在途未完请求不立即计入
+	Reasons     []string `json:"reasons"`
+}
+
+type Facts struct {
+	SchemaVersion uint16     `json:"schema_version"`
+	Ruleset       string     `json:"ruleset"`
+	Origin        string     `json:"origin"` // kernel_run 或 test_fixture
+	Window        Span       `json:"window"`
+	Victim        Object     `json:"victim"`
+	Evidence      []Evidence `json:"evidence"`
+	DataQuality   []Quality  `json:"data_quality"`
+}
+
+type Report struct {
+	Facts
+	Status         string   `json:"status"` // normal | attributed | insufficient_evidence
+	SuspectedCause *string  `json:"suspected_cause"`
+	RuleID         *string  `json:"rule_id"`
+	EvidenceIDs    []string `json:"evidence_ids"`
+	Reasons        []string `json:"reasons"` // 降级稳定原因码：too_few_requests / unlinked_io / multiple_supported_causes 等
+}
+```
+
+### 质量与降级硬约定
+- `0` 与 `null` 严格区分：纯 map 聚合路径没有 ringbuf 传输通道时，`lost_events` 填 `null` 而不填 `0`。
+- 长跑场景下 per-TID 表使用有界 `BPF_MAP_TYPE_LRU_HASH` 或显式清理策略，并将确认因满表失败的次数单独计入 `map_full`。
+- 关键配对表受损或同时满足两条独立根因时，返回 `status: "insufficient_evidence"`，绝不瞎猜。
+
+---
+
+## 2. CPU vs 块 I/O 归因规则与 6 条必测反例
+
+### 统一慢请求判定口径（初值，D2–D3 在 openEuler 校准后随 `ruleset` 冻结）
+- 10 秒判定窗内至少 100 个完成请求；P99 采用最近秩 `ceil(0.99 × n)`。
+- 慢请求阈值：`max(2 × baseline_p99, baseline_p99 + 1ms)`；窗口 P99 越线且至少 5 个慢请求越线才触发归因。
+- 按单个慢请求计算超额耗时 `excess = req_us - baseline_p99`：某条证据链须解释该请求至少 **50%** 超额耗时，且在至少 **80%** 慢请求上成立（防止单次毛刺掩盖全窗）。
+
+### 核心规则边界
+1. **`cpu.same_core.v1`（`cpu_contention`）**：
+   - **runnable 两条起点缺一不可**：① 目标被 `sched_wakeup(_new)` 唤醒；② 目标在 `sched_switch` 被切出时状态仍为 `TASK_RUNNING`（纯 CPU 竞争最常见，无新 wakeup）。
+   - **归属**：重建同核 `sched_switch` 运行片段，计算 `慢请求 ∩ runnable 等待 ∩ 同核竞争者运行` 并集时长（排除 idle）。
+2. **`io.sync_read.v1`（`block_io`）**：
+   - 目标 TID 进入同步 `pread64`，剔除读内已醒等 CPU 的时间，仅保留读内实际睡眠区间。
+   - 仅接纳目标活动 `pread64` 内同步下发、通过内核 request 身份完整配对到 `complete` 的块请求；遇到转交 kworker、部分完成、requeue 或归属不清时，返回 `unlinked_io`。
+3. **W2 扩展三类措辞边界**：
+   - `direct_reclaim`：目标 TID 慢请求内 direct reclaim 耗时足以解释延迟（缺页数仅作背景）。
+   - `slow_syscall`：按架构映射 syscall 编号，精准到“慢在某 syscall”（有更具体 I/O/回收/futex 证据时作上层证据）。
+   - `futex_wait`：仅计实际进入睡眠的 wait（排除立即返回 `EAGAIN`）；无锁拥有者证据时止于“等待 futex”，不点名持锁者。
+
+### 6 条必测反例（验收硬指标）
+1. 相邻核跑满、目标几乎无 runnable 等待 → CPU 交集为 0，不触发同核规则。
+2. 目标持续可运行被抢占切出再切入、全程无新 wakeup → 仍正确计入 runnable 等待。
+3. 后台异步回写使磁盘繁忙、但目标读命中页缓存 → 缺少目标块请求，不误报 `block_io`。
+4. 块完成回调落在 `kworker` 或中断上下文 → 凭 request 身份保留原归属，缺 issue 计 `missing_pair`，不认领给完成线程。
+5. 短窗仅 12 个请求 → 返回 `too_few_requests`；目标迁核无法重建同核分段 → 不点名特定竞争者。
+6. 读完成后醒来又等 CPU 8 ms → 8 ms 仅计入 runnable；若 CPU 与 I/O 均越线，返回 `multiple_supported_causes` 并同时展示两条链。
+
+---
+
+## 3. 教学实验包（`labs/`）与盲测 HTML 一体化设计
+
+- **统一演示微服**：内置于 `osdiag` 二进制，loopback HTTP + 单串行绑定 OS 线程的 worker；每请求执行固定轮数整数计算（校准 ~0.5 ms，结果参与校验防优化）+ 从预分配 64 MiB 专用文件对齐同步读 4 KiB（`O_DIRECT`）。请求耗时严格定义为 worker 开工到完成。
+- **三个实验**：`./labs/run cpu`（同核 vs 异核忙循环对照）、`./labs/run io`（专用设备有界读压力，D3 实测验证延迟落在 `issue→complete`）、`./labs/run blind`（随机注入并隐藏真值）。
+- **资源清理**：启动器登记本次创建的子进程/临时文件/设备映射，收到 `INT`/`TERM`/超时后按逆序清理。
+- **内嵌单页 HTML（`go:embed`，零外部构建链）**：
+  1. **现象页**：标明“实时/回放”“真实采集/测试样例”，不以场景名/文件名/颜色泄题；
+  2. **时间线查证**：点击慢请求展开 runnable / 竞争者 / 同步读 / 块请求时间轴，由学生或评委先选原因和证据；
+  3. **防泄题揭晓**：盲测揭晓前 HTTP 接口仅返回事实投影（剥离 `suspected_cause` / `rule_id`），点击揭晓后再返回锁定结论与注入真值。
+
+---
+
+## 4. 30% 设计文档蓝图与 AI 披露规范
+
+- **文档章节映射评分表**：第 1–2 章（代码实现 30%：场景边界与四层数据流）→ 第 3–5 章（设计文档 30%：时钟/配对/指标字典、规则与反例、实验与局限）→ 第 6 章（答辩 20%：盲测演示与证据复核）→ 第 7–8 章（工程规范 10%：双架构构建/三档开销/开源协议与 AI 披露）→ 第 9 章（教学 10%：三份一页实验指导书与判分依据）。
+- **标准 Git Trailer（连续四行，用于一键生成 AI 披露表）**：
+  ```text
+  AI-Assisted-By: <工具 / 实际模型>
+  AI-Scope: <模块；AI 参与生成或修改的内容>
+  Human-Review: <复核人；检查了哪项语义或代码>
+  Verification: <环境；执行的用例及结果，或待实测项>
+  ```
