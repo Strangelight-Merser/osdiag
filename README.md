@@ -1,0 +1,85 @@
+# osdiag
+
+基于 **eBPF CO-RE + Go** 的 openEuler 系统异常观测、确定性根因定位与操作系统教学实验工具。
+
+> 2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛（操作系统应用开发赛道）参赛作品。
+
+## 核心特点
+
+- **单二进制零依赖跨架构交付**：通过 `bpf2go` 在构建期嵌入 CO-RE eBPF 字节码，产出 `linux/arm64`（~9.4 MB）与 `linux/amd64`（~9.8 MB）静态 ELF，目标 openEuler 机器免装 Go、Clang 或 Python。
+- **五类典型异常全覆盖 + 异常触发短时采栈**：
+  1. CPU 调度延迟与同核竞争（`sched_wakeup(_new)` + `TASK_RUNNING` 抢占切出双起点）
+  2. 同步块 I/O 延迟抖动（`pread64` + 读内睡眠 + 内核 `request` 身份配对 `issue → complete`）
+  3. 内存直接回收（`mm_vmscan_direct_reclaim_begin/end` 配对 + 缺页背景）
+  4. 高耗时系统调用热点（ARM64 / x86_64 双架构编号映射）
+  5. 锁 / futex 阻塞等待（剔除立即返回的 `EAGAIN`，仅计实际睡眠）
+  - 仅在异常窗口触发 **5 秒采栈 + 30 秒冷却**，常态热路径保持在内核有界 map 聚合，实测常态工具 CPU 仅 **0.30 ms/s**、业务 P99 变化 **+0.05%**。
+- **单一事实来源与确定性归因**：实时采集与离线 `osdiag replay` 共用唯一纯函数 `Decide(Facts) Report`，每条结论绑定可核验的 `evidence_ids` 与 `data_quality`（证据不足或双因同时成立直接降级返回 `insufficient_evidence`，绝不靠猜测或 LLM 幻觉定根因）。
+- **一体化 OS 教学与盲测演示台**：内置原生单页 HTML（`osdiag serve --blind`），揭晓前后端严格通过 `BlindProjection` 剥离结论字段防泄题，配套 3 份一页 OS 实验指导书（`labs/cpu.md`、`labs/io.md`、`labs/blind.md`）与 4 份真实内核录制。
+
+## 演示视频
+
+- 现场演示与盲测回放视频链接：*[待录屏上传后填入公开访问链接]*
+
+## 快速开始
+
+### 1. 内核环境预检与实时观测（目标 Linux / openEuler 24.03）
+
+```bash
+# 检查系统架构、内核版本、/sys/kernel/btf/vmlinux、8 个关键 tracepoint 及真实 BPF 加载权限
+sudo ./dist/osdiag-linux-arm64 doctor
+
+# 实时输出每秒调度窗口 JSONL（支持 --pid / --tid 定向过滤）
+sudo ./dist/osdiag-linux-arm64 observe --windows 5 --top 5
+```
+
+### 2. 离线回放真实内核录制（免 root）
+
+```bash
+# 重新运行 Decide(Facts) 并输出 Markdown 诊断报告
+./dist/osdiag-linux-arm64 replay --format md testdata/recordings/cpu.json
+./dist/osdiag-linux-arm64 replay --format md testdata/recordings/io.json
+./dist/osdiag-linux-arm64 replay --format md testdata/recordings/futex.json
+./dist/osdiag-linux-arm64 replay --format md testdata/recordings/syscall.json
+```
+
+### 3. 启动 OS 教学盲测控制台（免 root）
+
+```bash
+# 盲测模式：打乱样本顺序、匿名化名称，揭晓前仅下发 Facts 事实投影
+./labs/run blind
+
+# 教学回放模式：直接展示全部 4 份真实内核录制的微秒级时间线与锁定判定
+./labs/run replay
+```
+浏览器打开 `http://127.0.0.1:8080`。
+
+### 4. 从源码构建与一键验收（基于 openEuler 24.03 容器）
+
+```bash
+make test-smoke      # 双架构静态构建 + doctor + observe + SIGTERM 探针卸载验证
+make test-cpu        # 同核 CPU 竞争正例 vs 异核满载反例真内核实测
+make test-e2e        # 同一服务分别慢在 CPU 与块 I/O 的双场景录制与离线回放一致验证
+make test-w2         # futex、syscall、reclaim 探针与短时采栈真内核验证
+make test-overhead   # 同机三档（off / steady / triggered_stack）开销实测
+```
+
+## 目录结构
+
+| 路径 | 说明 |
+|---|---|
+| `bpf/` | C eBPF CO-RE 探针源码（调度、块 I/O、内存回收、syscall、futex、采栈） |
+| `internal/doctor/` | 运行时内核 BTF、tracefs 与最小 BPF 加载/卸载预检 |
+| `internal/collect/` | `bpf2go` 嵌入、每秒窗口拉取、目标事件配对、`Facts` 装配与短时采栈 |
+| `internal/diagnose/` | 纯 Go 确定性归因引擎 `Decide(Facts)`、Markdown 渲染、盲测投影与反例单测 |
+| `internal/web/` | `go:embed` 原生单页盲测 HTML/JS/CSS 与防泄题 HTTP 服务 |
+| `internal/labsvc/` | 单串行绑核教学微服（固定计算 + 对齐 `O_DIRECT` 同步读）与压测录制 |
+| `labs/` | `./labs/run` 统一入口与 `cpu.md`、`io.md`、`blind.md` 三份教学实验指导书 |
+| `docs/` | 完整设计文档（[DESIGN.md](docs/DESIGN.md)）、模块契约（[CONTRACT.md](docs/CONTRACT.md)）与各专项实测记录 |
+| `testdata/recordings/` | 4 份真实 `kernel_run` 录制（`cpu.json`、`io.json`、`futex.json`、`syscall.json`） |
+
+## 文档与开源协议
+
+- 完整设计实现文档：[docs/DESIGN.md](docs/DESIGN.md)（含架构、规则与反例、实测数据、教学实验及完整 AI 工具使用披露表）
+- 模块契约规范：[docs/CONTRACT.md](docs/CONTRACT.md)
+- 开源协议：Go 用户态代码遵循 **Apache-2.0**，`bpf/` 内核探针遵循 **GPL-2.0**，文档遵循 **CC-BY-SA 4.0**（详见 [LICENSE](LICENSE)）。
