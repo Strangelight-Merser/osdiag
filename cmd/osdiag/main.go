@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"osdiag/internal/collect"
+	"osdiag/internal/diagnose"
 	"osdiag/internal/doctor"
 )
 
@@ -21,7 +23,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: osdiag doctor | observe [--windows N] [--top N]")
+		return fmt.Errorf("usage: osdiag doctor | observe [--windows N] [--top N] | replay [--format json|md] <file>")
 	}
 	switch os.Args[1] {
 	case "doctor":
@@ -36,6 +38,8 @@ func run() error {
 			return fmt.Errorf("kernel preflight failed; see JSON checks")
 		}
 		return nil
+	case "replay":
+		return replay(os.Args[2:], os.Stdout)
 	case "observe":
 		fs := flag.NewFlagSet("observe", flag.ContinueOnError)
 		windows := fs.Int("windows", 0, "number of one-second windows (0 until interrupted)")
@@ -52,4 +56,32 @@ func run() error {
 	default:
 		return fmt.Errorf("unknown command %q", os.Args[1])
 	}
+}
+
+func replay(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	format := fs.String("format", "json", "output format (json or md)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || (*format != "json" && *format != "md") {
+		return fmt.Errorf("usage: osdiag replay [--format json|md] <facts_or_report.json>")
+	}
+	data, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	var facts diagnose.Facts
+	if err = json.Unmarshal(data, &facts); err != nil {
+		return fmt.Errorf("decode recording: %w", err)
+	}
+	if code := diagnose.ValidateHeader(facts); code != "" {
+		return fmt.Errorf("%s (schema_version=%d, ruleset=%q, origin=%q)", code, facts.SchemaVersion, facts.Ruleset, facts.Origin)
+	}
+	report := diagnose.Decide(facts)
+	if *format == "md" {
+		_, err = io.WriteString(out, diagnose.RenderMarkdown(report))
+		return err
+	}
+	return json.NewEncoder(out).Encode(report)
 }
