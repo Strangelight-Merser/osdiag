@@ -1,0 +1,20 @@
+IMAGE := osdiag-dev
+RUN = docker run --rm --privileged -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE)
+# Both architectures embed the same little-endian CO-RE object.
+.NOTPARALLEL:
+.PHONY: build-docker build-arm64 build-amd64 test-smoke
+build-docker:
+	docker build -f Dockerfile.dev -t $(IMAGE) .
+build-arm64 build-amd64: build-docker
+	$(RUN) make dist/osdiag-linux-$(patsubst build-%,%,$@)
+test-smoke: build-arm64 build-amd64
+	$(RUN) bash scripts/smoke.sh
+build/vmlinux.h:
+	mkdir -p build
+	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@.tmp
+	mv $@.tmp $@
+internal/collect/sched_bpfel.go: bpf/sched.bpf.c build/vmlinux.h internal/collect/generate.go
+	go generate ./internal/collect
+dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -name '*.go') go.mod go.sum
+	mkdir -p dist
+	CGO_ENABLED=0 GOOS=linux GOARCH=$* go build -trimpath -o $@ ./cmd/osdiag

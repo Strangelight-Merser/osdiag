@@ -1,0 +1,4 @@
+/dist/
+/build/
+/internal/collect/sched_bpfel.go
+/internal/collect/sched_bpfel.o

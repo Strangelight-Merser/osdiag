@@ -1,0 +1,99 @@
+// Package doctor checks the running kernel rather than inferring access from UID.
+package doctor
+
+import (
+	"bufio"
+	"os"
+	"runtime"
+	"strings"
+	"syscall"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
+)
+
+type Report struct {
+	OS          string          `json:"os"`
+	Arch        string          `json:"arch"`
+	Kernel      string          `json:"kernel"`
+	BTF         string          `json:"btf"`
+	TraceFS     string          `json:"tracefs"`
+	Tracepoints map[string]bool `json:"tracepoints"`
+	Load        string          `json:"bpf_load_unload"`
+	OK          bool            `json:"ok"`
+}
+
+func Check() Report {
+	r := Report{Arch: runtime.GOARCH, Tracepoints: make(map[string]bool), OK: true}
+	data, err := os.ReadFile("/etc/os-release")
+	if err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if name, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
+				r.OS = strings.Trim(name, "\"")
+				break
+			}
+		}
+	}
+	data, err = os.ReadFile("/proc/sys/kernel/osrelease")
+	if err == nil {
+		r.Kernel = strings.TrimSpace(string(data))
+	}
+	const path = "/sys/kernel/btf/vmlinux"
+	if _, err := btf.LoadSpec(path); err != nil {
+		r.BTF = err.Error()
+		r.OK = false
+	} else {
+		r.BTF = path
+	}
+	r.TraceFS = traceFS()
+	events := []string{
+		"sched/sched_switch", "sched/sched_wakeup",
+		"block/block_rq_issue", "block/block_rq_complete",
+		"vmscan/mm_vmscan_direct_reclaim_begin", "vmscan/mm_vmscan_direct_reclaim_end",
+		"raw_syscalls/sys_enter", "raw_syscalls/sys_exit",
+	}
+	for _, event := range events {
+		_, err := os.ReadFile(r.TraceFS + "/events/" + event + "/id")
+		r.Tracepoints[event] = r.TraceFS != "" && err == nil
+		r.OK = r.OK && r.Tracepoints[event]
+	}
+	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:         "osdiag_check",
+		Type:         ebpf.RawTracepoint,
+		License:      "GPL",
+		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
+	})
+	if err == nil {
+		err = p.Close()
+	}
+	r.Load = "ok"
+	if err != nil {
+		r.Load = err.Error()
+		r.OK = false
+	}
+	r.OK = r.OK && r.OS != "" && r.Kernel != ""
+	return r
+}
+
+func traceFS() string {
+	file, err := os.Open("/proc/self/mounts")
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	sc := bufio.NewScanner(file)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) >= 3 && f[2] == "tracefs" {
+			return f[1]
+		}
+	}
+	// A debugfs mount may expose tracefs as an automatically mounted child.
+	var st syscall.Statfs_t
+	path := "/sys/kernel/debug/tracing"
+	if err := syscall.Statfs(path, &st); err == nil && st.Type == 0x74726163 {
+		return path
+	}
+	return ""
+}
