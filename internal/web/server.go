@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -19,22 +20,13 @@ import (
 //go:embed index.html
 var assets embed.FS
 
-// SymbolInfo holds an optional symbolized frame produced at collection time.
-type SymbolInfo struct {
-	Symbol string `json:"symbol,omitempty"`
-	Module string `json:"module,omitempty"`
-	Offset string `json:"offset,omitempty"`
-	Status string `json:"status,omitempty"`
-}
-
 // CaseInput describes one loaded recording served by the UI.
 type CaseInput struct {
-	ID           string
-	Label        string
-	TruthCause   string
-	Mode         string // "replay" or "live"
-	Report       diagnose.Report
-	StackSymbols map[string]SymbolInfo
+	ID         string
+	Label      string
+	TruthCause string
+	Mode       string // "replay" or "live"
+	Report     diagnose.Report
 }
 
 type Server struct {
@@ -44,11 +36,12 @@ type Server struct {
 }
 
 type caseSummary struct {
-	ID     string `json:"id"`
-	Label  string `json:"label"`
-	Mode   string `json:"mode"`
-	Origin string `json:"origin"`
-	Blind  bool   `json:"blind"`
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Mode    string `json:"mode"`
+	Ruleset string `json:"ruleset"`
+	Origin  string `json:"origin"`
+	Blind   bool   `json:"blind"`
 }
 
 type bucketStat struct {
@@ -73,7 +66,7 @@ type stackFrameView struct {
 	Addr   string `json:"addr"`
 	Symbol string `json:"symbol,omitempty"`
 	Module string `json:"module,omitempty"`
-	Offset string `json:"offset,omitempty"`
+	Offset uint64 `json:"offset,omitempty"`
 	Status string `json:"status,omitempty"`
 }
 
@@ -81,29 +74,34 @@ type stackPathView struct {
 	KernelID     int32            `json:"kernel_id"`
 	UserID       int32            `json:"user_id"`
 	Count        int              `json:"count"`
+	InCauseCount int              `json:"in_cause_count"`
 	TotalSamples int              `json:"total_samples"`
 	KernelFrames []stackFrameView `json:"kernel_frames"`
 	UserFrames   []stackFrameView `json:"user_frames"`
 }
 
 type stackSummaryView struct {
-	TotalSamples int             `json:"total_samples"`
-	FirstUS      int64           `json:"first_us,omitempty"`
-	LastUS       int64           `json:"last_us,omitempty"`
-	Success      *uint64         `json:"success,omitempty"`
-	Failure      *uint64         `json:"failure,omitempty"`
-	TopPaths     []stackPathView `json:"top_paths"`
+	TotalSamples   int             `json:"total_samples"`
+	InRequestCount int             `json:"in_request_count"`
+	InCauseCount   int             `json:"in_cause_count"`
+	FirstUS        int64           `json:"first_us,omitempty"`
+	LastUS         int64           `json:"last_us,omitempty"`
+	Success        *uint64         `json:"success,omitempty"`
+	Failure        *uint64         `json:"failure,omitempty"`
+	TopPaths       []stackPathView `json:"top_paths"`
 }
 
 type verdictView struct {
-	Status         string              `json:"status"`
-	SuspectedCause *string             `json:"suspected_cause"`
-	RuleID         *string             `json:"rule_id"`
-	EvidenceIDs    []string            `json:"evidence_ids"`
-	Reasons        []string            `json:"reasons"`
-	Markdown       string              `json:"markdown"`
-	Explanation    explain.Explanation `json:"explanation"`
-	TruthCause     string              `json:"truth_cause,omitempty"`
+	Status          string                    `json:"status"`
+	SuspectedCause  *string                   `json:"suspected_cause"`
+	RuleID          *string                   `json:"rule_id"`
+	EvidenceIDs     []string                  `json:"evidence_ids"`
+	Reasons         []string                  `json:"reasons"`
+	RequiredRoles   []string                  `json:"required_roles"`
+	WindowDurations []diagnose.WindowDuration `json:"window_durations,omitempty"`
+	Markdown        string                    `json:"markdown"`
+	Explanation     explain.Explanation       `json:"explanation"`
+	TruthCause      string                    `json:"truth_cause,omitempty"`
 }
 
 type casePayload struct {
@@ -145,32 +143,18 @@ func LoadTruthMap(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// LoadFiles loads one or more recording JSON files and runs diagnose.Decide on each.
+// LoadFiles loads one or more JSON or JSONL recording files and runs diagnose.Decide on each record.
 // Truth labels come strictly from truthOverride or independent truthMap (never guessed from filenames).
 func LoadFiles(paths []string, blind bool, truthOverride string, truthMap map[string]string, shuffle bool) ([]CaseInput, error) {
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("at least one recording JSON file is required")
+		return nil, fmt.Errorf("at least one recording JSON/JSONL file is required")
 	}
 	var out []CaseInput
-	for i, p := range paths {
-		raw, err := os.ReadFile(p)
+	for _, p := range paths {
+		f, err := os.Open(p)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", p, err)
+			return nil, fmt.Errorf("open %s: %w", p, err)
 		}
-		var facts diagnose.Facts
-		if err := json.Unmarshal(raw, &facts); err != nil {
-			return nil, fmt.Errorf("decode %s: %w", p, err)
-		}
-		if code := diagnose.ValidateHeader(facts); code != "" {
-			return nil, fmt.Errorf("%s: %s", p, code)
-		}
-		// Extract optional collection-time stack_symbols without coupling to diagnose.Facts struct changes.
-		var extra struct {
-			StackSymbols map[string]SymbolInfo `json:"stack_symbols"`
-		}
-		_ = json.Unmarshal(raw, &extra)
-
-		rep := diagnose.Decide(facts)
 		fileName := filepath.Base(p)
 		base := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 		truth := truthOverride
@@ -181,14 +165,38 @@ func LoadFiles(paths []string, blind bool, truthOverride string, truthMap map[st
 				truth = v
 			}
 		}
-		out = append(out, CaseInput{
-			ID:           fmt.Sprintf("case-%d", i+1),
-			Label:        base,
-			TruthCause:   truth,
-			Mode:         "replay",
-			Report:       rep,
-			StackSymbols: extra.StackSymbols,
-		})
+		dec := json.NewDecoder(f)
+		recIdx := 0
+		for {
+			var facts diagnose.Facts
+			err = dec.Decode(&facts)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("decode %s record %d: %w", p, recIdx+1, err)
+			}
+			if code := diagnose.ValidateHeader(facts); code != "" {
+				_ = f.Close()
+				return nil, fmt.Errorf("%s record %d: %s", p, recIdx+1, code)
+			}
+			recIdx++
+			label := base
+			if recIdx > 1 {
+				label = fmt.Sprintf("%s#%d", base, recIdx)
+			}
+			out = append(out, CaseInput{
+				Label:      label,
+				TruthCause: truth,
+				Mode:       "replay",
+				Report:     diagnose.Decide(facts),
+			})
+		}
+		_ = f.Close()
+		if recIdx == 0 {
+			return nil, fmt.Errorf("%s: empty recording", p)
+		}
 	}
 	if blind && shuffle && len(out) > 1 {
 		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -242,11 +250,12 @@ func (s *Server) handleCases(w http.ResponseWriter, r *http.Request) {
 	for _, c := range s.cases {
 		facts := diagnose.BlindProjection(c.Report)
 		list = append(list, caseSummary{
-			ID:     c.ID,
-			Label:  c.Label,
-			Mode:   c.Mode,
-			Origin: facts.Origin,
-			Blind:  s.blind,
+			ID:      c.ID,
+			Label:   c.Label,
+			Mode:    c.Mode,
+			Ruleset: facts.Ruleset,
+			Origin:  facts.Origin,
+			Blind:   s.blind,
 		})
 	}
 	writeJSON(w, list)
@@ -280,21 +289,57 @@ func (s *Server) handleCase(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, buildCasePayload(c, s.blind))
 }
 
-func buildVerdict(c CaseInput) verdictView {
-	r := c.Report
-	return verdictView{
-		Status:         r.Status,
-		SuspectedCause: r.SuspectedCause,
-		RuleID:         r.RuleID,
-		EvidenceIDs:    r.EvidenceIDs,
-		Reasons:        r.Reasons,
-		Markdown:       diagnose.RenderMarkdown(r),
-		Explanation:    explain.Offline(r),
-		TruthCause:     c.TruthCause,
+func requiredRolesFor(r diagnose.Report) []string {
+	if r.Status == "normal" {
+		return []string{}
+	}
+	if r.Status != "attributed" || r.SuspectedCause == nil {
+		return []string{"quality_or_reason"}
+	}
+	switch *r.SuspectedCause {
+	case "cpu_contention":
+		return []string{"runnable", "cpu_run"}
+	case "block_io":
+		return []string{"pread_or_sleep", "block_io"}
+	case "futex_wait":
+		return []string{"futex_sleep"}
+	case "slow_syscall":
+		return []string{"syscall"}
+	case "direct_reclaim":
+		return []string{"reclaim"}
+	case "cgroup_throttled":
+		return []string{"cgroup_throttled"}
+	default:
+		return []string{"any_evidence"}
 	}
 }
 
-func buildStackSummary(facts diagnose.Facts, symbols map[string]SymbolInfo) stackSummaryView {
+func buildVerdict(c CaseInput) verdictView {
+	r := c.Report
+	return verdictView{
+		Status:          r.Status,
+		SuspectedCause:  r.SuspectedCause,
+		RuleID:          r.RuleID,
+		EvidenceIDs:     r.EvidenceIDs,
+		Reasons:         r.Reasons,
+		RequiredRoles:   requiredRolesFor(r),
+		WindowDurations: r.WindowDurations,
+		Markdown:        diagnose.RenderMarkdown(r),
+		Explanation:     explain.Offline(r),
+		TruthCause:      c.TruthCause,
+	}
+}
+
+func inAnySpan(t int64, spans []diagnose.Span) bool {
+	for _, s := range spans {
+		if t >= s.StartUS && t < s.EndUS {
+			return true
+		}
+	}
+	return false
+}
+
+func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Span) stackSummaryView {
 	out := stackSummaryView{
 		TotalSamples: len(facts.StackSamples),
 		TopPaths:     []stackPathView{},
@@ -311,6 +356,7 @@ func buildStackSummary(facts diagnose.Facts, symbols map[string]SymbolInfo) stac
 	}
 	type pair struct{ k, u int32 }
 	counts := map[pair]int{}
+	inCause := map[pair]int{}
 	out.FirstUS = facts.StackSamples[0].TimeUS
 	out.LastUS = facts.StackSamples[0].TimeUS
 	for _, s := range facts.StackSamples {
@@ -320,24 +366,37 @@ func buildStackSummary(facts diagnose.Facts, symbols map[string]SymbolInfo) stac
 		if s.TimeUS > out.LastUS {
 			out.LastUS = s.TimeUS
 		}
-		counts[pair{s.KernelID, s.UserID}]++
+		p := pair{s.KernelID, s.UserID}
+		counts[p]++
+		if inAnySpan(s.TimeUS, reqSpans) {
+			out.InRequestCount++
+		}
+		if inAnySpan(s.TimeUS, causeSpans) {
+			out.InCauseCount++
+			inCause[p]++
+		}
 	}
 	type entry struct {
 		p pair
 		n int
+		c int
 	}
 	var list []entry
 	for p, n := range counts {
-		list = append(list, entry{p, n})
+		list = append(list, entry{p: p, n: n, c: inCause[p]})
 	}
+	// Rank cause-overlapping stack paths first, then by total count.
 	sort.Slice(list, func(i, j int) bool {
-		if list[i].n == list[j].n {
-			if list[i].p.k == list[j].p.k {
-				return list[i].p.u < list[j].p.u
-			}
+		if list[i].c != list[j].c {
+			return list[i].c > list[j].c
+		}
+		if list[i].n != list[j].n {
+			return list[i].n > list[j].n
+		}
+		if list[i].p.k != list[j].p.k {
 			return list[i].p.k < list[j].p.k
 		}
-		return list[i].n > list[j].n
+		return list[i].p.u < list[j].p.u
 	})
 	limit := len(list)
 	if limit > 5 {
@@ -347,12 +406,22 @@ func buildStackSummary(facts diagnose.Facts, symbols map[string]SymbolInfo) stac
 		if id < 0 {
 			return []stackFrameView{}
 		}
+		keys := facts.StackFrameKeys[id]
 		ips := facts.StackFrames[id]
-		frames := make([]stackFrameView, 0, len(ips))
-		for _, ip := range ips {
-			hex := fmt.Sprintf("0x%x", ip)
+		n := len(ips)
+		if len(keys) > n {
+			n = len(keys)
+		}
+		frames := make([]stackFrameView, 0, n)
+		for i := 0; i < n; i++ {
+			hex := ""
+			if i < len(keys) && keys[i] != "" {
+				hex = keys[i]
+			} else if i < len(ips) {
+				hex = fmt.Sprintf("0x%x", ips[i])
+			}
 			fv := stackFrameView{Addr: hex}
-			if sym, ok := symbols[hex]; ok {
+			if sym, ok := facts.StackSymbols[hex]; ok {
 				fv.Symbol = sym.Symbol
 				fv.Module = sym.Module
 				fv.Offset = sym.Offset
@@ -369,6 +438,7 @@ func buildStackSummary(facts diagnose.Facts, symbols map[string]SymbolInfo) stac
 			KernelID:     e.p.k,
 			UserID:       e.p.u,
 			Count:        e.n,
+			InCauseCount: e.c,
 			TotalSamples: out.TotalSamples,
 			KernelFrames: resolve(e.p.k),
 			UserFrames:   resolve(e.p.u),
@@ -383,12 +453,13 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 	var baseP99 int64
 	var pageFaults *int64
 	var reqs, timing []diagnose.Evidence
+	var reqSpans, causeSpans []diagnose.Span
+
 	for _, e := range facts.Evidence {
 		switch {
 		case e.Metric == diagnose.Baseline:
 			baseP99 = e.Value
 		case e.Metric == "page_fault_count" || e.Unit == "count":
-			// Non-duration counter metrics are shown as summary counts, never plotted as duration bars.
 			if e.Metric == "page_fault_count" {
 				v := e.Value
 				if pageFaults == nil {
@@ -400,10 +471,17 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 		case e.Metric == diagnose.Request:
 			if e.Window.EndUS > facts.Window.StartUS && e.Window.EndUS <= facts.Window.EndUS {
 				reqs = append(reqs, e)
+				reqSpans = append(reqSpans, e.Window)
 			}
 		default:
 			if e.Unit == "us" && overlap(facts.Window, e.Window) {
 				timing = append(timing, e)
+				if e.Metric == diagnose.WakeWait || e.Metric == diagnose.PreemptWait ||
+					e.Metric == diagnose.Block || e.Metric == diagnose.Sleep ||
+					e.Metric == diagnose.Futex || e.Metric == diagnose.Reclaim ||
+					strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) {
+					causeSpans = append(causeSpans, e.Window)
+				}
 			}
 		}
 	}
@@ -427,7 +505,7 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 	winDur := facts.Window.EndUS - facts.Window.StartUS
 	step := winDur / 10
 	if step <= 0 {
-		step = 1_000_000
+		step = 100_000
 	}
 	bucketDurs := make([][]int64, 10)
 	for i := 0; i < 10; i++ {
@@ -460,38 +538,57 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 		}
 	}
 
-	sort.Slice(slowReqs, func(i, j int) bool {
-		if slowReqs[i].Value == slowReqs[j].Value {
-			return slowReqs[i].Window.StartUS < slowReqs[j].Window.StartUS
-		}
-		return slowReqs[i].Value > slowReqs[j].Value
-	})
-	limit := len(slowReqs)
-	if limit > 25 {
-		limit = 25
-	}
-	slowViews := make([]slowReqView, 0, limit)
-	for _, req := range slowReqs[:limit] {
-		var related []diagnose.Evidence
-		for _, e := range timing {
-			if overlap(req.Window, e.Window) {
-				related = append(related, e)
+	var slowViews []slowReqView
+	if facts.Ruleset == "window.v1" && len(reqs) == 0 {
+		// Thread-window mode: show the full observation window as one inspectable timeline item.
+		sort.Slice(timing, func(i, j int) bool {
+			if timing[i].Window.StartUS == timing[j].Window.StartUS {
+				return timing[i].ID < timing[j].ID
 			}
-		}
-		sort.Slice(related, func(i, j int) bool {
-			if related[i].Window.StartUS == related[j].Window.StartUS {
-				return related[i].ID < related[j].ID
+			return timing[i].Window.StartUS < timing[j].Window.StartUS
+		})
+		slowViews = []slowReqView{{
+			ID:       "window",
+			StartUS:  facts.Window.StartUS,
+			EndUS:    facts.Window.EndUS,
+			Duration: winDur,
+			ExcessUS: 0,
+			Evidence: timing,
+		}}
+	} else {
+		sort.Slice(slowReqs, func(i, j int) bool {
+			if slowReqs[i].Value == slowReqs[j].Value {
+				return slowReqs[i].Window.StartUS < slowReqs[j].Window.StartUS
 			}
-			return related[i].Window.StartUS < related[j].Window.StartUS
+			return slowReqs[i].Value > slowReqs[j].Value
 		})
-		slowViews = append(slowViews, slowReqView{
-			ID:       req.ID,
-			StartUS:  req.Window.StartUS,
-			EndUS:    req.Window.EndUS,
-			Duration: req.Value,
-			ExcessUS: req.Value - baseP99,
-			Evidence: related,
-		})
+		limit := len(slowReqs)
+		if limit > 25 {
+			limit = 25
+		}
+		slowViews = make([]slowReqView, 0, limit)
+		for _, req := range slowReqs[:limit] {
+			var related []diagnose.Evidence
+			for _, e := range timing {
+				if overlap(req.Window, e.Window) {
+					related = append(related, e)
+				}
+			}
+			sort.Slice(related, func(i, j int) bool {
+				if related[i].Window.StartUS == related[j].Window.StartUS {
+					return related[i].ID < related[j].ID
+				}
+				return related[i].Window.StartUS < related[j].Window.StartUS
+			})
+			slowViews = append(slowViews, slowReqView{
+				ID:       req.ID,
+				StartUS:  req.Window.StartUS,
+				EndUS:    req.Window.EndUS,
+				Duration: req.Value,
+				ExcessUS: req.Value - baseP99,
+				Evidence: related,
+			})
+		}
 	}
 
 	p := casePayload{
@@ -512,7 +609,7 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 		PageFaults:      pageFaults,
 		Buckets:         buckets,
 		SlowRequests:    slowViews,
-		Stacks:          buildStackSummary(facts, c.StackSymbols),
+		Stacks:          buildStackSummary(facts, reqSpans, causeSpans),
 		DataQuality:     facts.DataQuality,
 	}
 	if !blind {

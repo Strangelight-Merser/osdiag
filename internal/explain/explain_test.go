@@ -36,6 +36,7 @@ func TestOfflineExplainRealRecordings(t *testing.T) {
 		{"io.json", "block_io", "pread64"},
 		{"futex.json", "futex_wait", "futex"},
 		{"syscall.json", "slow_syscall", "clock_nanosleep"},
+		{"reclaim.json", "direct_reclaim", "memcg"},
 	} {
 		rep := loadReport(t, tc.file)
 		exp := Offline(rep)
@@ -46,6 +47,35 @@ func TestOfflineExplainRealRecordings(t *testing.T) {
 		if !strings.Contains(md, tc.want) {
 			t.Fatalf("%s: expected markdown to mention %q, got:\n%s", tc.file, tc.want, md)
 		}
+	}
+}
+
+func TestWindowRulesetDoesNotClaimRequestP99(t *testing.T) {
+	tid := uint32(42)
+	cause := "slow_syscall"
+	ruleID := "syscall.slow.v1"
+	rep := diagnose.Report{
+		Facts: diagnose.Facts{
+			SchemaVersion: 1,
+			Ruleset:       "window.v1",
+			Origin:        "test_fixture",
+			Window:        diagnose.Span{StartUS: 0, EndUS: 1_000_000},
+			Victim:        diagnose.Object{TID: &tid},
+			Evidence: []diagnose.Evidence{
+				{ID: "e1", Object: diagnose.Object{TID: &tid}, Metric: "syscall:clock_nanosleep", Value: 900000, Unit: "us", Samples: 1, Window: diagnose.Span{StartUS: 0, EndUS: 900000}, Sources: []string{"raw_syscalls:sys_enter"}},
+			},
+		},
+		Status:         "attributed",
+		SuspectedCause: &cause,
+		RuleID:         &ruleID,
+		EvidenceIDs:    []string{"e1"},
+	}
+	exp := Offline(rep)
+	if strings.Contains(exp.ThreadState+exp.EvidenceStory, "慢请求") || strings.Contains(exp.EvidenceStory, "P99") {
+		t.Fatalf("window.v1 explanation must not claim request P99 fault: %+v", exp)
+	}
+	if !strings.Contains(exp.EvidenceStory, "墙钟") {
+		t.Fatalf("expected window.v1 explanation to talk about wall-time distribution: %+v", exp)
 	}
 }
 

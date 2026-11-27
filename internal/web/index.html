@@ -24,7 +24,6 @@
     --t-block: #2ea043;
     --t-syscall: #d29922;
     --t-futex: #db61a2;
-    --t-reclaim: #79c0ff;
   }
   * { box-sizing: border-box; }
   body {
@@ -235,6 +234,7 @@
   <div class="badges">
     <select id="caseSelect" aria-label="选择案例"></select>
     <span id="modeBadge" class="badge"></span>
+    <span id="rulesetBadge" class="badge"></span>
     <span id="originBadge" class="badge kernel"></span>
     <span id="blindBadge" class="badge blind" style="display:none">盲测防泄题已开启</span>
   </div>
@@ -243,8 +243,8 @@
 <main>
   <section class="card">
     <h2>
-      <span>1. 窗口现象概览（10 × 1 秒桶）</span>
-      <span class="step-tag">先看业务 P99 变化，不提前暴露根因</span>
+      <span id="overviewTitle">1. 窗口现象概览（10 × 1 秒桶）</span>
+      <span class="step-tag">先看客观指标变化，不提前暴露根因</span>
     </h2>
     <div class="metrics-grid" id="metricsGrid"></div>
     <div class="buckets" id="bucketsChart"></div>
@@ -252,16 +252,16 @@
 
   <section class="card">
     <h2>
-      <span>2. 慢请求时间线查证（8 轨微秒对齐）</span>
-      <span class="step-tag">点选单个慢请求，syscall 与 futex 分轨展示</span>
+      <span>2. 时间线查证（8 轨微秒对齐）</span>
+      <span class="step-tag">点选慢请求或窗口，核对内核事件交集并勾选关键证据</span>
     </h2>
     <div class="split">
       <div>
-        <div class="muted" style="margin-bottom:6px">慢请求列表（按耗时降序，最多展示 25 条）</div>
+        <div class="muted" style="margin-bottom:6px">慢请求 / 窗口列表</div>
         <div class="req-list" id="reqList"></div>
       </div>
       <div>
-        <div id="timelineMeta" class="muted" style="margin-bottom:6px">请选择左侧慢请求</div>
+        <div id="timelineMeta" class="muted" style="margin-bottom:6px">请选择左侧条目</div>
         <div class="timeline" id="timeline"></div>
         <div class="ev-scroll">
           <table>
@@ -285,7 +285,7 @@
   <section class="card">
     <h2>
       <span>3. 异常触发调用栈样本（Top Stack Paths）</span>
-      <span class="step-tag">按本窗栈样本组合计数，兼容符号名与十六进制地址</span>
+      <span class="step-tag">区分原因区间内有效栈与背景栈，展示符号、模块与偏移</span>
     </h2>
     <div id="stackMeta" class="muted" style="margin-bottom:8px"></div>
     <div id="stackList"></div>
@@ -293,20 +293,22 @@
 
   <section class="card">
     <h2>
-      <span>4. 作答、50/50 盲测计分与教学原理解释</span>
-      <span class="step-tag">盲测揭晓前后端仅下发 Facts 事实投影</span>
+      <span>4. 作答、独立真值三项核对与教学原理解释</span>
+      <span class="step-tag">学生 vs 真值 · 算法 vs 真值 · 必要证据角色完整度</span>
     </h2>
     <div class="quiz-row">
       <label class="muted" for="guessSelect">你的判断：</label>
       <select id="guessSelect">
+        <option value="normal">正常无异常 (normal)</option>
         <option value="cpu_contention">CPU 同核竞争 (cpu_contention)</option>
+        <option value="cgroup_throttled">cgroup 配额节流 (cgroup_throttled)</option>
         <option value="block_io">块 I/O 延迟抖动 (block_io)</option>
-        <option value="direct_reclaim">内存直接回收 (direct_reclaim)</option>
+        <option value="direct_reclaim">内存直接/memcg 回收 (direct_reclaim)</option>
         <option value="slow_syscall">慢系统调用热点 (slow_syscall)</option>
         <option value="futex_wait">锁 / futex 等待 (futex_wait)</option>
         <option value="insufficient_evidence">证据不足 / 拒判 (insufficient_evidence)</option>
       </select>
-      <span class="muted" id="pickedCount">已勾选 0 条证据</span>
+      <span class="muted" id="pickedCount">已勾选 0 条证据 · 0 条质量域</span>
       <button id="revealBtn" class="primary">揭晓系统判定与真值</button>
     </div>
     <div id="verdictArea" class="verdict-box"></div>
@@ -315,11 +317,12 @@
   <section class="card">
     <h2>
       <span>5. 数据质量审计（data_quality）</span>
-      <span class="step-tag">0 表示已测为零，null 表示不适用</span>
+      <span class="step-tag">拒判题可勾选受损质量域作为依据；0 表示已测为零，null 表示不适用</span>
     </h2>
     <table>
       <thead>
         <tr>
+          <th>拒判依据</th>
           <th>Scope</th>
           <th>Status</th>
           <th>LostEvents</th>
@@ -338,7 +341,8 @@ const state = {
   cases: [],
   current: null,
   selectedReqIdx: 0,
-  pickedEvidence: new Set(),
+  pickedEvidence: new Map(), // id -> metric
+  pickedQuality: new Set(),  // scope
   highlightedEv: null
 };
 
@@ -361,6 +365,18 @@ function fmtObj(o) {
   return parts.join(' · ') || '-';
 }
 
+function roleForMetric(m) {
+  if (m === 'runnable_wakeup' || m === 'runnable_preempt') return 'runnable';
+  if (m === 'cpu_run') return 'cpu_run';
+  if (m === 'pread64' || m === 'pread_sleep') return 'pread_or_sleep';
+  if (m === 'block_sync_issue_complete') return 'block_io';
+  if (m === 'futex_wait_sleep') return 'futex_sleep';
+  if (m === 'direct_reclaim') return 'reclaim';
+  if (m === 'cgroup_throttled') return 'cgroup_throttled';
+  if (m && m.startsWith('syscall:')) return 'syscall';
+  return 'other';
+}
+
 async function init() {
   const res = await fetch('/api/cases');
   state.cases = await res.json();
@@ -378,6 +394,7 @@ async function init() {
 
 async function loadCase(id) {
   state.pickedEvidence.clear();
+  state.pickedQuality.clear();
   state.selectedReqIdx = 0;
   state.highlightedEv = null;
   updatePickedCount();
@@ -403,6 +420,7 @@ function renderHeader(d) {
   const modeBadge = document.getElementById('modeBadge');
   modeBadge.textContent = d.mode === 'live' ? '实时采集' : '离线回放';
   modeBadge.className = 'badge ' + (d.mode === 'live' ? 'live' : '');
+  document.getElementById('rulesetBadge').textContent = 'ruleset: ' + d.ruleset;
   const originBadge = document.getElementById('originBadge');
   originBadge.textContent = d.origin === 'kernel_run' ? '真实内核采集 (kernel_run)' : '测试样例 (test_fixture)';
   document.getElementById('blindBadge').style.display = d.blind ? 'inline-block' : 'none';
@@ -411,6 +429,32 @@ function renderHeader(d) {
 function renderOverview(d) {
   const grid = document.getElementById('metricsGrid');
   clear(grid);
+  const chart = document.getElementById('bucketsChart');
+  clear(chart);
+
+  if (d.ruleset === 'window.v1' && d.total_requests === 0) {
+    document.getElementById('overviewTitle').textContent = '1. 外部线程窗口概览（无业务请求埋点）';
+    const winUS = d.window.end_us - d.window.start_us;
+    const cards = [
+      ['目标线程', fmtObj(d.victim)],
+      ['观测窗口时长', fmtUS(winUS)],
+      ['规则口径', '线程墙钟分布 (window.v1)']
+    ];
+    if (d.page_faults !== null && d.page_faults !== undefined) {
+      cards.push(['缺页计数（背景）', String(d.page_faults)]);
+    }
+    cards.forEach(([k, v]) => {
+      const box = el('div', 'metric-box');
+      box.appendChild(el('div', 'metric-label', k));
+      box.appendChild(el('div', 'metric-val', v));
+      grid.appendChild(box);
+    });
+    chart.style.display = 'none';
+    return;
+  }
+
+  document.getElementById('overviewTitle').textContent = '1. 窗口现象概览（10 × 1 秒桶）';
+  chart.style.display = 'grid';
   const cards = [
     ['受害对象', fmtObj(d.victim)],
     ['完成请求数', d.total_requests.toLocaleString('en-US')],
@@ -429,8 +473,6 @@ function renderOverview(d) {
     grid.appendChild(box);
   });
 
-  const chart = document.getElementById('bucketsChart');
-  clear(chart);
   const maxP99 = Math.max(1, ...d.buckets.map(b => b.p99_us));
   d.buckets.forEach(b => {
     const col = el('div', 'bucket-col');
@@ -457,10 +499,13 @@ function renderRequests(d) {
   d.slow_requests.forEach((r, idx) => {
     const btn = el('button', 'req-item' + (idx === state.selectedReqIdx ? ' active' : ''));
     const top = el('div', 'top');
-    top.appendChild(el('span', null, '请求 #' + r.id));
+    top.appendChild(el('span', null, r.id === 'window' ? '整窗观测' : ('请求 #' + r.id)));
     top.appendChild(el('span', null, fmtUS(r.duration_us)));
     btn.appendChild(top);
-    btn.appendChild(el('div', 'sub', `超额 +${fmtUS(r.excess_us)} · 关联事件 ${r.evidence.length} 条`));
+    const sub = r.id === 'window'
+      ? `窗口内事件 ${r.evidence.length} 条`
+      : `超额 +${fmtUS(r.excess_us)} · 关联事件 ${r.evidence.length} 条`;
+    btn.appendChild(el('div', 'sub', sub));
     btn.addEventListener('click', () => {
       state.selectedReqIdx = idx;
       renderRequests(d);
@@ -474,17 +519,17 @@ function renderTimeline(req) {
   const spanStart = req.start_us;
   const spanDur = Math.max(1, req.end_us - req.start_us);
   document.getElementById('timelineMeta').textContent =
-    `请求 #${req.id} 区间 [${req.start_us}, ${req.end_us}) µs · 总耗时 ${fmtUS(req.duration_us)}（超额 +${fmtUS(req.excess_us)}）`;
+    `${req.id === 'window' ? '观测窗口' : ('请求 #' + req.id)} 区间 [${req.start_us}, ${req.end_us}) µs · 总时长 ${fmtUS(req.duration_us)}`;
 
   const lanes = [
-    { name: '请求本身', color: 'var(--t-req)', segs: [{ start_us: req.start_us, end_us: req.end_us, label: 'request #' + req.id }] },
+    { name: req.id === 'window' ? '观测窗口' : '请求本身', color: 'var(--t-req)', segs: [{ start_us: req.start_us, end_us: req.end_us, label: req.id }] },
     { name: 'Runnable 等待', color: 'var(--t-runnable)', segs: [] },
-    { name: '同核竞争者运行', color: 'var(--t-peer)', segs: [] },
+    { name: '同核占位竞争者', color: 'var(--t-peer)', segs: [] },
     { name: '同步读 pread64', color: 'var(--t-pread)', segs: [] },
     { name: '读内睡眠', color: 'var(--t-sleep)', segs: [] },
     { name: '块请求 I/O', color: 'var(--t-block)', segs: [] },
     { name: '系统调用 syscall', color: 'var(--t-syscall)', segs: [] },
-    { name: '锁等待 futex / 回收', color: 'var(--t-futex)', segs: [] }
+    { name: '锁 / 回收 / 配额', color: 'var(--t-futex)', segs: [] }
   ];
 
   req.evidence.forEach(e => {
@@ -495,7 +540,7 @@ function renderTimeline(req) {
     else if (e.metric === 'pread_sleep') lanes[4].segs.push(item);
     else if (e.metric === 'block_sync_issue_complete' || e.metric === 'unlinked_io') lanes[5].segs.push(item);
     else if (e.metric.startsWith('syscall:')) lanes[6].segs.push(item);
-    else if (e.metric === 'futex_wait_sleep' || e.metric === 'direct_reclaim') lanes[7].segs.push(item);
+    else if (e.metric === 'futex_wait_sleep' || e.metric === 'direct_reclaim' || e.metric === 'cgroup_throttled') lanes[7].segs.push(item);
   });
 
   const tl = document.getElementById('timeline');
@@ -529,7 +574,7 @@ function renderTimeline(req) {
     cb.type = 'checkbox';
     cb.checked = state.pickedEvidence.has(e.id);
     cb.addEventListener('change', () => {
-      if (cb.checked) state.pickedEvidence.add(e.id);
+      if (cb.checked) state.pickedEvidence.set(e.id, e.metric);
       else state.pickedEvidence.delete(e.id);
       updatePickedCount();
     });
@@ -554,14 +599,17 @@ function renderStacks(stacks) {
     return;
   }
   const statStr = (stacks.success !== undefined && stacks.failure !== undefined)
-    ? ` · 采栈成功 ${stacks.success} / 失败 ${stacks.failure}` : '';
-  meta.textContent = `共采集 ${stacks.total_samples} 个本窗栈样本（采样跨度 [${stacks.first_us}, ${stacks.last_us}] µs${statStr}），按（用户栈 + 内核栈）路径组合排序：`;
+    ? ` · helper 成功 ${stacks.success} / 失败 ${stacks.failure}` : '';
+  meta.textContent = `本窗栈样本 ${stacks.total_samples} 个（原因区间内 ${stacks.in_cause_count} 个，请求区间内 ${stacks.in_request_count} 个，跨度 [${stacks.first_us}, ${stacks.last_us}] µs${statStr}）：`;
 
   stacks.top_paths.forEach((p, idx) => {
     const card = el('details', 'stack-card');
     if (idx === 0) card.open = true;
     const pct = Math.round((p.count / Math.max(1, p.total_samples)) * 100);
-    const sum = el('summary', null, `路径 #${idx + 1}：出现 ${p.count} / ${p.total_samples} 栈样本（${pct}%） · kernel_id=${p.kernel_id} · user_id=${p.user_id}`);
+    const tag = p.in_cause_count > 0 ? `原因相关栈 ${p.in_cause_count} 次` : '背景栈';
+    const sum = el('summary', null,
+      `路径 #${idx + 1} [${tag}]：出现 ${p.count} / ${p.total_samples} 栈样本（${pct}%） · kernel_id=${p.kernel_id} · user_id=${p.user_id}`
+    );
     sum.style.cursor = 'pointer';
     sum.style.fontWeight = '600';
     card.appendChild(sum);
@@ -574,9 +622,10 @@ function renderStacks(stacks) {
       }
       const ol = el('ol', 'frame-list');
       frames.forEach(f => {
+        const offStr = (f.offset !== undefined && f.offset !== null && f.offset > 0) ? `+0x${Number(f.offset).toString(16)}` : '';
         const label = f.symbol
-          ? `${f.symbol}${f.offset ? '+' + f.offset : ''}${f.module ? ' [' + f.module + ']' : ''} (${f.addr})`
-          : `${f.addr}${f.module ? ' [' + f.module + (f.offset ? '+' + f.offset : '') + ']' : ''} (${f.status || 'raw_addr'})`;
+          ? `${f.symbol}${offStr}${f.module ? ' [' + f.module + ']' : ''} (${f.addr})`
+          : `${f.addr}${f.module ? ' [' + f.module + offStr + ']' : ''} (${f.status || 'raw_addr'})`;
         ol.appendChild(el('li', null, label));
       });
       card.appendChild(ol);
@@ -588,7 +637,8 @@ function renderStacks(stacks) {
 }
 
 function updatePickedCount() {
-  document.getElementById('pickedCount').textContent = `已勾选 ${state.pickedEvidence.size} 条证据`;
+  document.getElementById('pickedCount').textContent =
+    `已勾选 ${state.pickedEvidence.size} 条证据 · ${state.pickedQuality.size} 条质量域`;
 }
 
 async function revealVerdict() {
@@ -602,7 +652,6 @@ async function revealVerdict() {
 function highlightEvidence(id) {
   state.highlightedEv = id;
   if (!state.current) return;
-  // Find slow request containing this evidence and select it.
   const idx = (state.current.slow_requests || []).findIndex(r => (r.evidence || []).some(e => e.id === id));
   if (idx >= 0) {
     state.selectedReqIdx = idx;
@@ -612,26 +661,66 @@ function highlightEvidence(id) {
   if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
+function computeEvidenceScore(v) {
+  const roles = v.required_roles || [];
+  if (roles.length === 0) return { score: 50, detail: '正常样本无需额外故障证据（50/50）' };
+  if (roles.includes('quality_or_reason')) {
+    const ok = state.pickedQuality.size > 0 || state.pickedEvidence.size > 0;
+    return {
+      score: ok ? 50 : 0,
+      detail: ok ? `已引用质量/拒判依据（50/50）` : '拒判题需在下表勾选受损质量域或冲突证据（0/50）'
+    };
+  }
+  const evSet = new Set(v.evidence_ids || []);
+  const matchedRoles = new Set();
+  let invalidPicks = 0;
+  state.pickedEvidence.forEach((metric, id) => {
+    if (!evSet.has(id)) {
+      invalidPicks++;
+      return;
+    }
+    matchedRoles.add(roleForMetric(metric));
+  });
+  let hitRoles = 0;
+  roles.forEach(r => { if (matchedRoles.has(r) || r === 'any_evidence' && matchedRoles.size > 0) hitRoles++; });
+  const rawScore = Math.round((hitRoles / roles.length) * 50);
+  const penalty = Math.min(rawScore, invalidPicks * 10);
+  const finalScore = Math.max(0, rawScore - penalty);
+  return {
+    score: finalScore,
+    detail: `必要证据角色命中 ${hitRoles}/${roles.length}（需 ${roles.join(' + ')}），无关勾选扣 ${penalty} 分 → ${finalScore}/50`
+  };
+}
+
 function renderVerdict(v, guess) {
-  const actual = v.status === 'attributed' ? v.suspected_cause : v.status;
+  const actualAlgo = v.status === 'attributed' ? v.suspected_cause : v.status;
+  const truth = v.truth_cause || '';
+  const refAnswer = truth || actualAlgo;
   const box = document.getElementById('verdictArea');
   clear(box);
   box.className = 'verdict-box';
 
   if (guess) {
-    const hit = guess === actual;
-    box.className = 'verdict-box ' + (hit ? 'match' : 'mismatch');
-    const picked = Array.from(state.pickedEvidence);
-    const evSet = new Set(v.evidence_ids || []);
-    const evHits = picked.filter(id => evSet.has(id)).length;
-    const causeScore = hit ? 50 : 0;
-    const evScore = picked.length > 0 ? Math.round((evHits / picked.length) * 50) : 0;
-    const scoreLine = el('div', null,
-      `你的判断：${guess} → ${hit ? '✅ 命中' : '❌ 未命中'}（原因分 ${causeScore}/50 + 证据命中 ${evHits}/${picked.length} → 证据分 ${evScore}/50 = 总分 ${causeScore + evScore}/100）`
+    const studentMatchesRef = guess === refAnswer;
+    const algoMatchesTruth = truth ? (actualAlgo === truth) : null;
+    box.className = 'verdict-box ' + (studentMatchesRef ? 'match' : 'mismatch');
+    const causeScore = studentMatchesRef ? 50 : 0;
+    const evRes = computeEvidenceScore(v);
+    const total = causeScore + evRes.score;
+
+    const s1 = el('div', null,
+      `1) 学生 vs ${truth ? '独立实验真值' : '系统判定'}：你选 ${guess}，对照 ${refAnswer} → ${studentMatchesRef ? '✅ 一致' : '❌ 不一致'}（${causeScore}/50）`
     );
-    scoreLine.style.fontWeight = '600';
-    scoreLine.style.marginBottom = '8px';
-    box.appendChild(scoreLine);
+    s1.style.fontWeight = '600';
+    box.appendChild(s1);
+    if (algoMatchesTruth !== null) {
+      box.appendChild(el('div', null,
+        `2) 系统算法 vs 独立实验真值：算法判定 ${actualAlgo}，真值 ${truth} → ${algoMatchesTruth ? '✅ 算法正确' : '⚠️ 算法与真值不一致'}`
+      ));
+    }
+    const s3 = el('div', null, `3) 证据链完整度：${evRes.detail} · 综合得分 ${total}/100`);
+    s3.style.marginBottom = '8px';
+    box.appendChild(s3);
   }
 
   const head = el('div');
@@ -645,9 +734,14 @@ function renderVerdict(v, guess) {
   box.appendChild(head);
   box.appendChild(el('div', 'muted', `锁定证据数：${(v.evidence_ids || []).length} 条`));
 
+  if (v.window_durations && v.window_durations.length) {
+    const wd = el('div', 'muted', '窗口墙钟分布：' + v.window_durations.map(x => `${x.cause}=${x.duration_us}µs (${(x.share*100).toFixed(1)}%)`).join(' · '));
+    box.appendChild(wd);
+  }
+
   if (v.explanation) {
     const ex = el('div', 'explain-box');
-    const exTitle = el('div', null, `为什么是这个结论？（只读教学解释 · ${v.explanation.mode}）`);
+    const exTitle = el('div', null, `为什么是这个结论？（只读教学解释 · ${v.explanation.mode} · ${v.explanation.ruleset}）`);
     exTitle.style.fontWeight = '600';
     exTitle.style.marginBottom = '6px';
     ex.appendChild(exTitle);
@@ -682,6 +776,17 @@ function renderQuality(d) {
   clear(body);
   (d.data_quality || []).forEach(q => {
     const tr = el('tr');
+    const tdChk = el('td');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = state.pickedQuality.has(q.scope);
+    cb.addEventListener('change', () => {
+      if (cb.checked) state.pickedQuality.add(q.scope);
+      else state.pickedQuality.delete(q.scope);
+      updatePickedCount();
+    });
+    tdChk.appendChild(cb);
+    tr.appendChild(tdChk);
     tr.appendChild(el('td', null, q.scope));
     tr.appendChild(el('td', null, q.status));
     tr.appendChild(el('td', null, fmtOpt(q.lost_events)));
