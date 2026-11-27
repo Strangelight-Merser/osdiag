@@ -41,11 +41,17 @@ type Wait struct {
 }
 
 type Probe struct {
-	obj      schedObjects
-	links    []link.Link
-	reader   *ringbuf.Reader
-	ioEvents []diagnose.Evidence
-	OriginUS int64
+	obj            schedObjects
+	links          []link.Link
+	reader         *ringbuf.Reader
+	intervals      []diagnose.Evidence
+	slowStreak     int
+	nextSamplingUS int64
+	faultPath      string
+	previousFaults faultReading
+	samples        []diagnose.StackSample
+	stackFrames    map[int32][]uint64
+	OriginUS       int64
 }
 
 func Start(pid, tid uint32) (*Probe, error) {
@@ -60,16 +66,21 @@ func StartRecording(tid uint32) (*Probe, error) {
 }
 
 func start(pid, tid uint32, record bool) (*Probe, error) {
-	p := &Probe{OriginUS: MonoUS()}
+	p := &Probe{OriginUS: MonoUS(), stackFrames: map[int32][]uint64{}}
 	spec, err := loadSched()
 	if err != nil {
 		return nil, err
 	}
 	nr := uint32(0)
 	if record {
+		p.faultPath = fmt.Sprintf("/proc/%d/stat", tid)
+		if pid != 0 {
+			p.faultPath = fmt.Sprintf("/proc/%d/task/%d/stat", pid, tid)
+		}
+		p.previousFaults = readFaults(p.faultPath)
 		nr = uint32(syscall.SYS_PREAD64)
 	}
-	if err = spec.RewriteConstants(map[string]interface{}{"pread_nr": nr, "target_pid": pid, "target_tid": tid}); err != nil {
+	if err = spec.RewriteConstants(map[string]interface{}{"futex_nr": uint32(syscall.SYS_FUTEX), "pread_nr": nr, "target_pid": pid, "target_tid": tid}); err != nil {
 		return nil, err
 	}
 	if err = spec.LoadAndAssign(&p.obj, nil); err != nil {
@@ -91,6 +102,8 @@ func start(pid, tid uint32, record bool) (*Probe, error) {
 			hook{"block_rq_requeue", p.obj.OsdiagRequeue},
 			hook{"block_rq_issue", p.obj.OsdiagIssue},
 			hook{"block_bio_queue", p.obj.OsdiagQueue},
+			hook{"mm_vmscan_direct_reclaim_end", p.obj.OsdiagReclaimEnd},
+			hook{"mm_vmscan_direct_reclaim_begin", p.obj.OsdiagReclaimBegin},
 			hook{"sys_exit", p.obj.OsdiagExit},
 			hook{"sys_enter", p.obj.OsdiagEnter})
 	}
@@ -140,8 +153,14 @@ func (p *Probe) Drain() ([]Wait, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(rec.RawSample) == 16 {
+			if err := p.decodeStack(rec.RawSample); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if len(rec.RawSample) == 24 {
-			if err := p.decodeIO(rec.RawSample); err != nil {
+			if err := p.decodeInterval(rec.RawSample); err != nil {
 				return nil, err
 			}
 			continue

@@ -44,6 +44,12 @@ func qualityReason(f Facts) string {
 	}
 	seen := map[string]bool{}
 	for _, q := range f.DataQuality {
+		// Older recordings have no W2 scopes. When an active probe lost
+		// its only event, its quality still matters even without evidence.
+		switch q.Scope {
+		case "syscall", "futex", "reclaim":
+			required[q.Scope] = true
+		}
 		if !required[q.Scope] {
 			continue
 		}
@@ -168,6 +174,9 @@ func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
 	if ambiguous {
 		delete(c, disk)
 	}
+	if unlinked {
+		delete(c, rule{"syscall.slow.v1", "slow_syscall", "pread64"})
+	}
 	return c, unlinked
 }
 
@@ -261,13 +270,28 @@ func Decide(f Facts) Report {
 	for _, req := range requests[first:] {
 		c, gap := requestChains(req, timing, f.Victim)
 		unlinked = unlinked || gap
-		for rule, chain := range c {
-			var us int64
-			for _, s := range union(chain.spans) {
-				us += s.duration()
+		excess := req.Value - base.Value
+		minimum := excess/2 + excess%2
+		var cpuSpans []Span
+		for _, chain := range c {
+			chain.spans = union(chain.spans)
+		}
+		if sched := c[cpu]; sched != nil {
+			if spanDuration(sched.spans) >= minimum {
+				cpuSpans = sched.spans
 			}
-			excess := req.Value - base.Value
-			if us < excess/2+excess%2 {
+		}
+		for rule, chain := range c {
+			us := spanDuration(chain.spans)
+			if rule.cause == "slow_syscall" && len(cpuSpans) > 0 {
+				// A syscall remains open while its thread is runnable.
+				// Count a second cause only when independent time qualifies.
+				us = 0
+				for _, s := range chain.spans {
+					us += spanDuration(without(s, cpuSpans))
+				}
+			}
+			if us < minimum {
 				continue
 			}
 			if totals[rule] == nil {
