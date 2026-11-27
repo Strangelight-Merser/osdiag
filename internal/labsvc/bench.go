@@ -97,13 +97,19 @@ func summarize(phase string, worker identity, peer *identity, requests []request
 	return r
 }
 
-func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expected uint64) ([]request, []collect.Wait, error) {
+func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expected uint64, period time.Duration) ([]request, []collect.Wait, error) {
 	transport := &http.Transport{MaxIdleConnsPerHost: 8}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	deadline := time.Now().Add(time.Duration(endUS+p.OriginUS-collect.MonoUS()) * time.Microsecond)
+	var arrivals <-chan time.Time
+	if period > 0 {
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		arrivals = ticker.C
+	}
 	var clients sync.WaitGroup
 	samples := make(chan request, 16)
 	errs := make(chan error, 8)
@@ -112,6 +118,16 @@ func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expe
 		go func() {
 			defer clients.Done()
 			for time.Now().Before(deadline) && ctx.Err() == nil {
+				if arrivals != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-arrivals:
+					}
+					if !time.Now().Before(deadline) {
+						return
+					}
+				}
 				req, err := http.NewRequestWithContext(ctx, "GET", s.url, nil)
 				if err != nil {
 					errs <- err
@@ -127,6 +143,10 @@ func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expe
 				resp.Body.Close()
 				if err != nil {
 					errs <- err
+					return
+				}
+				if q.ReadError != "" {
+					errs <- fmt.Errorf("worker pread: %s", q.ReadError)
 					return
 				}
 				if q.Checksum != expected || q.identity != s.worker {
@@ -178,7 +198,7 @@ func Bench(ctx context.Context, out io.Writer, cpu, other, rounds int, duration 
 		return fmt.Errorf("choose distinct CPUs, positive rounds and duration")
 	}
 	origin := collect.MonoUS()
-	s, err := serve(cpu, rounds, origin)
+	s, err := serve(cpu, rounds, origin, nil)
 	if err != nil {
 		return err
 	}
@@ -210,7 +230,7 @@ func Bench(ctx context.Context, out io.Writer, cpu, other, rounds int, duration 
 			}
 			start := collect.MonoUS() - origin
 			end := start + duration.Microseconds()
-			requests, waits, err := measure(ctx, s, p, end, expected)
+			requests, waits, err := measure(ctx, s, p, end, expected, 0)
 			var busyUS int64
 			if stopBusy != nil {
 				busyUS = stopBusy()

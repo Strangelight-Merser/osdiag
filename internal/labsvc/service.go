@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -20,9 +21,10 @@ type identity struct {
 }
 type request struct {
 	identity
-	StartUS  int64  `json:"start_us"`
-	EndUS    int64  `json:"end_us"`
-	Checksum uint64 `json:"checksum"`
+	StartUS   int64  `json:"start_us"`
+	EndUS     int64  `json:"end_us"`
+	ReadError string `json:"read_error,omitempty"`
+	Checksum  uint64 `json:"checksum"`
 }
 
 // Each caller is a dedicated goroutine. Exiting while locked retires the
@@ -69,7 +71,7 @@ type service struct {
 	close  func()
 }
 
-func serve(cpu, rounds int, origin int64) (service, error) {
+func serve(cpu, rounds int, origin int64, file *os.File) (service, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return service{}, err
@@ -84,9 +86,17 @@ func serve(cpu, rounds int, origin int64) (service, error) {
 		if err != nil {
 			return
 		}
+		buf := aligned(blockSize)
+		var index int64
 		for reply := range jobs {
 			r := request{identity: id, StartUS: collect.MonoUS() - origin}
 			r.Checksum = compute(1, rounds)
+			if file != nil {
+				index = (index + 997) % (fileSize / blockSize)
+				if err := readBlock(file, buf, index*blockSize); err != nil {
+					r.ReadError = err.Error()
+				}
+			}
 			r.EndUS = collect.MonoUS() - origin
 			reply <- r
 		}

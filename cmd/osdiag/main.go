@@ -25,7 +25,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: osdiag doctor | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file>")
+		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file>")
 	}
 	switch os.Args[1] {
 	case "doctor":
@@ -42,6 +42,21 @@ func run() error {
 		return nil
 	case "replay":
 		return replay(os.Args[2:], os.Stdout)
+	case "lab-run":
+		fs := flag.NewFlagSet("lab-run", flag.ContinueOnError)
+		cpu := fs.Int("cpu", 0, "worker CPU")
+		rounds := fs.Int("rounds", 250000, "integer rounds per request")
+		dir := fs.String("data-dir", "", "directory for the dedicated direct-read file")
+		out := fs.String("out", "build/recordings", "recording directory")
+		if err := fs.Parse(os.Args[2:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("unexpected lab-run argument")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		return labsvc.Record(ctx, *cpu, *rounds, *dir, *out)
 	case "cpu-bench":
 		fs := flag.NewFlagSet("cpu-bench", flag.ContinueOnError)
 		cpu := fs.Int("cpu", 0, "worker CPU and same-core interferer CPU")

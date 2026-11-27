@@ -22,3 +22,7 @@ dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -
 .PHONY: test-cpu
 test-cpu: build-arm64 build-amd64
 	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_contention.sh $(CPU_ARGS)
+
+.PHONY: test-e2e
+test-e2e: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_io_e2e.sh

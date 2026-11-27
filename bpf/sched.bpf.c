@@ -32,6 +32,127 @@ static __always_inline struct counters *stats(void)
     __u32 zero = 0;
     return bpf_map_lookup_elem(&totals, &zero);
 }
+// One selected serial reader. A second bio or request makes the whole read
+// ambiguous. All identities expire at syscall exit, including unfinished I/O.
+const volatile __u32 pread_nr;
+struct read_state {
+    __u64 enter, asleep, bio, rq, issue, complete;
+    __u32 dev, bytes, ambiguous;
+};
+struct io_counts { __u64 lost, missing; };
+TABLE(reading, BPF_MAP_TYPE_ARRAY, 1, struct read_state);
+TABLE(io_quality, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct io_counts);
+enum io_kind { READ_SPAN = 1, SLEEP_SPAN, BLOCK_SPAN, UNLINKED_SPAN };
+struct osdiag_io_event { __u64 start, end; __u32 kind, dev; };
+static __always_inline struct read_state *active(void)
+{
+    __u32 zero = 0;
+    return bpf_map_lookup_elem(&reading, &zero);
+}
+static __always_inline void io_error(int missing)
+{
+    __u32 zero = 0;
+    struct io_counts *c = bpf_map_lookup_elem(&io_quality, &zero);
+    if (c) {
+        if (missing) c->missing++;
+        else c->lost++;
+    }
+}
+static __always_inline void emit_io(__u64 start, __u64 end, __u32 kind, __u32 dev)
+{
+    struct osdiag_io_event e = {start, end, kind, dev};
+    if (bpf_ringbuf_output(&events, &e, sizeof(e), 0)) io_error(0);
+}
+SEC("raw_tp/sys_enter")
+int osdiag_enter(struct bpf_raw_tracepoint_args *ctx)
+{
+    if (ctx->args[1] != pread_nr || (__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    struct read_state *r = active();
+    if (r) *r = (struct read_state){.enter = bpf_ktime_get_ns()};
+    return 0;
+}
+SEC("raw_tp/sys_exit")
+int osdiag_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+    if ((__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    struct read_state *r = active();
+    if (!r || !r->enter) return 0;
+    __u64 now = bpf_ktime_get_ns();
+    emit_io(r->enter, now, READ_SPAN, 0);
+    if (!r->ambiguous && r->complete && r->dev && r->bytes && ctx->args[1] == r->bytes)
+        emit_io(r->issue, r->complete, BLOCK_SPAN, r->dev);
+    else
+        emit_io(r->enter, now, UNLINKED_SPAN, 0);
+    r->enter = 0;
+    return 0;
+}
+SEC("raw_tp/block_bio_queue")
+int osdiag_queue(struct bpf_raw_tracepoint_args *ctx)
+{
+    if ((__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    struct read_state *r = active();
+    if (!r || !r->enter) return 0;
+    struct bio *bio = (void *)ctx->args[0];
+    if (r->bio || r->issue || (BPF_CORE_READ(bio, bi_opf) & 255) != 0) r->ambiguous = 1;
+    r->bio = (__u64)bio;
+    return 0;
+}
+SEC("raw_tp/block_rq_issue")
+int osdiag_issue(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct read_state *r = active();
+    if (!r || !r->enter || !r->bio) return 0;
+    struct request *rq = (void *)ctx->args[0];
+    struct bio *bio = BPF_CORE_READ(rq, bio);
+    if ((__u64)bio != r->bio) return 0;
+    // Keep a known handoff distinct from a lost issue. Neither can produce
+    // a block span, but only the latter increments missing_pair.
+    if ((__u32)bpf_get_current_pid_tgid() != target_tid ||
+        r->issue || bio != BPF_CORE_READ(rq, biotail))
+        r->ambiguous = 1;
+    r->rq = (__u64)rq;
+    r->bytes = BPF_CORE_READ(rq, __data_len);
+    r->dev = BPF_CORE_READ(bio, bi_bdev, bd_dev);
+    r->issue = bpf_ktime_get_ns();
+    return 0;
+}
+SEC("raw_tp/block_rq_complete")
+int osdiag_complete(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct read_state *r = active();
+    if (!r || !r->enter || !r->bio) return 0;
+    struct request *rq = (void *)ctx->args[0];
+    if (BPF_CORE_READ(rq, bio) != (struct bio *)r->bio) return 0;
+    if (r->rq != (__u64)rq || !r->issue) {
+        io_error(1);
+        r->ambiguous = 1;
+    } else if (ctx->args[1] || ctx->args[2] != r->bytes || r->complete) {
+        r->ambiguous = 1;
+    } else {
+        r->complete = bpf_ktime_get_ns();
+    }
+    // Retire the identity immediately, before the allocator can reuse it.
+    r->bio = 0;
+    return 0;
+}
+SEC("raw_tp/block_rq_requeue")
+int osdiag_requeue(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct read_state *r = active();
+    if (r && r->enter && r->bio &&
+        BPF_CORE_READ((struct request *)ctx->args[0], bio) == (struct bio *)r->bio)
+        r->ambiguous = 1;
+    return 0;
+}
+static __always_inline void end_sleep(__u32 tid, __u64 now)
+{
+    if (!pread_nr || tid != target_tid) return;
+    struct read_state *r = active();
+    if (r && r->enter && r->asleep) {
+        emit_io(r->asleep, now, SLEEP_SPAN, 0);
+        r->asleep = 0;
+    }
+}
 static __always_inline void update_error(struct counters *c, long err)
 {
     if (err == -7) // E2BIG: capacity failure. LRU eviction itself is successful.
@@ -71,8 +192,11 @@ static __always_inline int wake(struct task_struct *p)
         return 0;
     if (bpf_core_read(&tid, sizeof(tid), &p->pid))
         c->read_err++;
-    else if (matches(p, tid, c))
-        begin(tid, bpf_ktime_get_ns(), 1, c);
+    else if (matches(p, tid, c)) {
+        __u64 now = bpf_ktime_get_ns();
+        end_sleep(tid, now);
+        begin(tid, now, 1, c);
+    }
     return 0;
 }
 SEC("raw_tp/sched_wakeup")
@@ -188,8 +312,25 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
     if (!h) return 0;
     h->run[h->cursor++ & (HISTORY - 1)] = (struct slice){h->last, now, out};
     h->last = now;
-    if (matches(next, tid, c)) finish(tid, now, h, c);
-    if (matches(prev, out, c) && runnable(ctx, prev, c)) begin(out, now, ctx->args[0] ? 3 : 2, c);
+    if (matches(next, tid, c)) {
+        if (pread_nr && tid == target_tid) {
+            struct read_state *r = active();
+            // A switch-in without the matching wake cannot separate sleep
+            // from runnable time. Discard the open interval.
+            if (r && r->enter && r->asleep) {
+                r->asleep = 0;
+                io_error(1);
+            }
+        }
+        finish(tid, now, h, c);
+    }
+    if (matches(prev, out, c)) {
+        if (runnable(ctx, prev, c)) begin(out, now, ctx->args[0] ? 3 : 2, c);
+        else if (pread_nr && out == target_tid) {
+            struct read_state *r = active();
+            if (r && r->enter) r->asleep = now;
+        }
+    }
     return 0;
 }
 char LICENSE[] SEC("license") = "GPL";

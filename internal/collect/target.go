@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"unsafe"
 
+	"osdiag/internal/diagnose"
+
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -42,29 +44,55 @@ type Probe struct {
 	obj      schedObjects
 	links    []link.Link
 	reader   *ringbuf.Reader
+	ioEvents []diagnose.Evidence
 	OriginUS int64
 }
 
 func Start(pid, tid uint32) (*Probe, error) {
+	return start(pid, tid, false)
+}
+
+func StartRecording(tid uint32) (*Probe, error) {
+	if tid == 0 {
+		return nil, fmt.Errorf("recording requires a worker TID")
+	}
+	return start(0, tid, true)
+}
+
+func start(pid, tid uint32, record bool) (*Probe, error) {
 	p := &Probe{OriginUS: MonoUS()}
 	spec, err := loadSched()
 	if err != nil {
 		return nil, err
 	}
-	if err = spec.RewriteConstants(map[string]interface{}{"target_pid": pid, "target_tid": tid}); err != nil {
+	nr := uint32(0)
+	if record {
+		nr = uint32(syscall.SYS_PREAD64)
+	}
+	if err = spec.RewriteConstants(map[string]interface{}{"pread_nr": nr, "target_pid": pid, "target_tid": tid}); err != nil {
 		return nil, err
 	}
 	if err = spec.LoadAndAssign(&p.obj, nil); err != nil {
 		return nil, fmt.Errorf("load scheduler probes: %w", err)
 	}
-	hooks := []struct {
+	type hook struct {
 		name string
 		prog *ebpf.Program
-	}{
+	}
+	hooks := []hook{
 		{"sched_migrate_task", p.obj.OsdiagMigrate},
 		{"sched_wakeup", p.obj.OsdiagWake},
 		{"sched_wakeup_new", p.obj.OsdiagWakeNew},
 		{"sched_switch", p.obj.OsdiagSwitch},
+	}
+	if record {
+		hooks = append(hooks,
+			hook{"block_rq_complete", p.obj.OsdiagComplete},
+			hook{"block_rq_requeue", p.obj.OsdiagRequeue},
+			hook{"block_rq_issue", p.obj.OsdiagIssue},
+			hook{"block_bio_queue", p.obj.OsdiagQueue},
+			hook{"sys_exit", p.obj.OsdiagExit},
+			hook{"sys_enter", p.obj.OsdiagEnter})
 	}
 	if pid == 0 && tid == 0 {
 		hooks = hooks[3:]
@@ -111,6 +139,12 @@ func (p *Probe) Drain() ([]Wait, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if len(rec.RawSample) == 24 {
+			if err := p.decodeIO(rec.RawSample); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		var e struct {
 			Start, End                            uint64
