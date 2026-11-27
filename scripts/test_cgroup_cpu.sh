@@ -38,11 +38,15 @@ for mode in competition quota; do
 done
 # The first window can close a switch-out predating probe attachment. Keep
 # its quality result in the raw recording and evaluate all three full windows.
-jq -se 'length==4 and all(.[1:][]; .suspected_cause=="cpu_contention" and ([.evidence[]|select(.metric=="cgroup_throttled")]|length)==0)' "$out/competition.jsonl" >/dev/null
-jq -se --argjson peer "$peer" 'length==4 and all(.[1:][]; . as $r | .reasons==["multiple_supported_causes"] and
+jq -se 'length==4 and all(.[1:][]; .origin=="kernel_run" and .status=="attributed" and .rule_id=="cpu.same_core.v1" and .suspected_cause=="cpu_contention" and ([.evidence[]|select(.metric=="cgroup_throttled")]|length)==0)' "$out/competition.jsonl" >/dev/null
+jq -se --argjson peer "$peer" 'length==4 and all(.[1:][]; . as $r | .origin=="kernel_run" and .status=="insufficient_evidence" and .rule_id==null and .suspected_cause==null and .reasons==["cgroup_quota_confounded"] and
     any(.data_quality[]; .scope=="cgroup" and any(.cgroups[]; .cpu_max=="20000 100000" and .nr_throttled>0 and .throttled_usec>0)) and
     any(.evidence[]; .metric=="cgroup_throttled" and (.id as $id|$r.evidence_ids|index($id))!=null) and
     any(.evidence[]; .metric=="cpu_run" and .object.tid==$peer and (.id as $id|$r.evidence_ids|index($id))!=null))' "$out/quota.jsonl" >/dev/null
 for ((i=0;i<40;i++)); do [[ $(ids) == "$before" ]] && break; sleep .05; done
 [[ $(ids) == "$before" ]]
+cat "$out/competition.jsonl" "$out/quota.jsonl" > "$out/cgroup_confounded.jsonl"
+"$bin" replay --format jsonl "$out/cgroup_confounded.jsonl" > "$out/replay.jsonl"
+[[ $(sha256sum < "$out/cgroup_confounded.jsonl") == "$(sha256sum < "$out/replay.jsonl")" ]]
+cp "$out/cgroup_confounded.jsonl" testdata/recordings/cgroup_confounded.jsonl
 echo "PASS: same-core peer with and without ancestor quota; raw reports in $out"

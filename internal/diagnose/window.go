@@ -25,9 +25,7 @@ func decideWindow(r Report, timing []Evidence) Report {
 	var winners []rule
 	for rule, chain := range c {
 		us := spanDuration(union(chain.spans))
-		if rule != quota {
-			r.WindowDurations = append(r.WindowDurations, WindowDuration{rule.id, rule.detail, us, float64(us) / float64(duration)})
-		}
+		r.WindowDurations = append(r.WindowDurations, WindowDuration{rule.id, rule.detail, us, float64(us) / float64(duration)})
 		if us < minimum {
 			continue
 		}
@@ -61,6 +59,9 @@ func decideWindow(r Report, timing []Evidence) Report {
 		r.Status = "attributed"
 		r.RuleID = &w.id
 		r.SuspectedCause = &w.cause
+		if w == cpu {
+			return guardCPU(r, []cpuSupport{{c[w], spanDuration(union(c[w].spans)) - minimum + 1}}, 1)
+		}
 		return r
 	default:
 		return r.reject("multiple_supported_causes")

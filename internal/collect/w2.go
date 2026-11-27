@@ -60,6 +60,7 @@ func (p *Probe) triggerSampling() error {
 	if err := p.obj.StackUntil.Put(uint32(0), uint64(now+samplingWindowUS)*1000); err != nil {
 		return err
 	}
+	p.sampling = diagnose.SamplingWindow{Epoch: p.sampling.Epoch + 1, Span: diagnose.Span{StartUS: now - p.OriginUS, EndUS: now + samplingWindowUS - p.OriginUS}}
 	p.nextSamplingUS = now + samplingWindowUS + samplingCooldownUS
 	p.slowStreak = 0
 	return nil
@@ -99,6 +100,10 @@ func (p *Probe) decodeStack(raw []byte) error {
 }
 
 func (p *Probe) appendStacks(f *diagnose.Facts, assigned bool) {
+	if p.sampling.Epoch != 0 && p.sampling.EndUS > f.Window.StartUS {
+		sampling := p.sampling
+		f.Sampling = &sampling
+	}
 	for _, s := range p.samples {
 		if assigned || s.TimeUS >= f.Window.StartUS && s.TimeUS < f.Window.EndUS {
 			f.StackSamples = append(f.StackSamples, s)
