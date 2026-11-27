@@ -600,15 +600,17 @@ function renderStacks(stacks) {
   }
   const statStr = (stacks.success !== undefined && stacks.failure !== undefined)
     ? ` · helper 成功 ${stacks.success} / 失败 ${stacks.failure}` : '';
-  meta.textContent = `本窗栈样本 ${stacks.total_samples} 个（原因区间内 ${stacks.in_cause_count} 个，请求区间内 ${stacks.in_request_count} 个，跨度 [${stacks.first_us}, ${stacks.last_us}] µs${statStr}）：`;
+  const reasonSummary = stacks.by_reason
+    ? ' · 触发类型：' + Object.entries(stacks.by_reason).map(([k, v]) => `${k}=${v}`).join(', ') : '';
+  meta.textContent = `本窗栈样本 ${stacks.total_samples} 个（请求区间内 ${stacks.in_request_count} 个，与任意等待事件重叠 ${stacks.in_any_wait_count} 个，跨度 [${stacks.first_us}, ${stacks.last_us}] µs${statStr}${reasonSummary}）：`;
 
   stacks.top_paths.forEach((p, idx) => {
     const card = el('details', 'stack-card');
     if (idx === 0) card.open = true;
     const pct = Math.round((p.count / Math.max(1, p.total_samples)) * 100);
-    const tag = p.in_cause_count > 0 ? `原因相关栈 ${p.in_cause_count} 次` : '背景栈';
+    const rTag = p.reasons ? Object.entries(p.reasons).map(([k, v]) => `${k}:${v}`).join(' ') : 'unspecified';
     const sum = el('summary', null,
-      `路径 #${idx + 1} [${tag}]：出现 ${p.count} / ${p.total_samples} 栈样本（${pct}%） · kernel_id=${p.kernel_id} · user_id=${p.user_id}`
+      `路径 #${idx + 1} [${rTag}]：出现 ${p.count} / ${p.total_samples} 栈样本（${pct}%） · kernel_id=${p.kernel_id} · user_id=${p.user_id}`
     );
     sum.style.cursor = 'pointer';
     sum.style.fontWeight = '600';
@@ -623,9 +625,16 @@ function renderStacks(stacks) {
       const ol = el('ol', 'frame-list');
       frames.forEach(f => {
         const offStr = (f.offset !== undefined && f.offset !== null && f.offset > 0) ? `+0x${Number(f.offset).toString(16)}` : '';
-        const label = f.symbol
-          ? `${f.symbol}${offStr}${f.module ? ' [' + f.module + ']' : ''} (${f.addr})`
-          : `${f.addr}${f.module ? ' [' + f.module + offStr + ']' : ''} (${f.status || 'raw_addr'})`;
+        const idTag = f.build_id ? ` build-id=${f.build_id.slice(0, 12)}` : '';
+        const foffTag = (f.file_offset !== undefined && f.file_offset !== null) ? ` file+0x${Number(f.file_offset).toString(16)}` : '';
+        let label;
+        if (f.symbol) {
+          label = `${f.symbol}${offStr}${f.module ? ' [' + f.module + ']' : ''} (${f.addr}${idTag}${foffTag})`;
+        } else if (f.nearest_symbol) {
+          label = `最近标签：${f.nearest_symbol}${offStr}${f.module ? ' [' + f.module + ']' : ''}（函数范围未确认 · ${f.status || 'nearest_unbounded'} · ${f.addr}）`;
+        } else {
+          label = `${f.addr}${f.module ? ' [' + f.module + offStr + ']' : ''} (${f.status || 'raw_addr'}${idTag}${foffTag})`;
+        }
         ol.appendChild(el('li', null, label));
       });
       card.appendChild(ol);
@@ -661,15 +670,31 @@ function highlightEvidence(id) {
   if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
-function computeEvidenceScore(v) {
+function computeEvidenceScore(v, algoMatchesTruth) {
+  if (algoMatchesTruth === false) {
+    return { score: null, detail: '算法与独立实验真值不一致，已暂停自动证据评分，请人工复核证据链' };
+  }
   const roles = v.required_roles || [];
   if (roles.length === 0) return { score: 50, detail: '正常样本无需额外故障证据（50/50）' };
-  if (roles.includes('quality_or_reason')) {
-    const ok = state.pickedQuality.size > 0 || state.pickedEvidence.size > 0;
-    return {
-      score: ok ? 50 : 0,
-      detail: ok ? `已引用质量/拒判依据（50/50）` : '拒判题需在下表勾选受损质量域或冲突证据（0/50）'
-    };
+  if (roles.includes('degraded_quality')) {
+    const degraded = new Set(v.degraded_scopes || []);
+    if (degraded.size === 0) {
+      const hasEv = state.pickedEvidence.size > 0;
+      return { score: hasEv ? 50 : 0, detail: hasEv ? '已引用拒判相关样本证据（50/50）' : '拒判题请勾选对应证据或受损质量域（0/50）' };
+    }
+    let hit = 0, wrong = 0;
+    state.pickedQuality.forEach(sc => { if (degraded.has(sc)) hit++; else wrong++; });
+    if (hit > 0 && wrong === 0) {
+      return { score: 50, detail: `命中受损质量域（${Array.from(degraded).join(', ')}）→ 50/50` };
+    }
+    return { score: 0, detail: `需勾选实际受损的质量域（${Array.from(degraded).join(', ')}），勾选健康域不得分 → 0/50` };
+  }
+  if (roles.includes('multiple_causes')) {
+    const evSet = new Set(v.evidence_ids || []);
+    const pickedRoles = new Set();
+    state.pickedEvidence.forEach((metric, id) => { if (evSet.has(id)) pickedRoles.add(roleForMetric(metric)); });
+    const ok = pickedRoles.size >= 2;
+    return { score: ok ? 50 : 0, detail: ok ? `已勾选 ${pickedRoles.size} 类独立冲突原因证据 → 50/50` : '多因拒判需至少勾选 2 类不同原因证据 → 0/50' };
   }
   const evSet = new Set(v.evidence_ids || []);
   const matchedRoles = new Set();
@@ -682,7 +707,7 @@ function computeEvidenceScore(v) {
     matchedRoles.add(roleForMetric(metric));
   });
   let hitRoles = 0;
-  roles.forEach(r => { if (matchedRoles.has(r) || r === 'any_evidence' && matchedRoles.size > 0) hitRoles++; });
+  roles.forEach(r => { if (matchedRoles.has(r) || (r === 'any_evidence' && matchedRoles.size > 0)) hitRoles++; });
   const rawScore = Math.round((hitRoles / roles.length) * 50);
   const penalty = Math.min(rawScore, invalidPicks * 10);
   const finalScore = Math.max(0, rawScore - penalty);
@@ -705,8 +730,7 @@ function renderVerdict(v, guess) {
     const algoMatchesTruth = truth ? (actualAlgo === truth) : null;
     box.className = 'verdict-box ' + (studentMatchesRef ? 'match' : 'mismatch');
     const causeScore = studentMatchesRef ? 50 : 0;
-    const evRes = computeEvidenceScore(v);
-    const total = causeScore + evRes.score;
+    const evRes = computeEvidenceScore(v, algoMatchesTruth);
 
     const s1 = el('div', null,
       `1) 学生 vs ${truth ? '独立实验真值' : '系统判定'}：你选 ${guess}，对照 ${refAnswer} → ${studentMatchesRef ? '✅ 一致' : '❌ 不一致'}（${causeScore}/50）`
@@ -718,7 +742,8 @@ function renderVerdict(v, guess) {
         `2) 系统算法 vs 独立实验真值：算法判定 ${actualAlgo}，真值 ${truth} → ${algoMatchesTruth ? '✅ 算法正确' : '⚠️ 算法与真值不一致'}`
       ));
     }
-    const s3 = el('div', null, `3) 证据链完整度：${evRes.detail} · 综合得分 ${total}/100`);
+    const totalStr = evRes.score === null ? '综合得分：待人工复核' : `综合得分 ${causeScore + evRes.score}/100`;
+    const s3 = el('div', null, `3) 证据链完整度：${evRes.detail} · ${totalStr}`);
     s3.style.marginBottom = '8px';
     box.appendChild(s3);
   }
@@ -732,10 +757,17 @@ function renderVerdict(v, guess) {
   head.textContent = parts.join(' · ');
   head.style.fontWeight = '600';
   box.appendChild(head);
-  box.appendChild(el('div', 'muted', `锁定证据数：${(v.evidence_ids || []).length} 条`));
+  const cov = v.cause_stack_coverage;
+  const covStr = (cov && cov.total_samples > 0 && cov.matched_reason)
+    ? ` · 有效原因栈覆盖（reason=${cov.matched_reason}，非空且落入原因区间）：${cov.valid_cause_samples}/${cov.total_samples}`
+    : '';
+  box.appendChild(el('div', 'muted', `锁定证据数：${(v.evidence_ids || []).length} 条${covStr}`));
 
   if (v.window_durations && v.window_durations.length) {
-    const wd = el('div', 'muted', '窗口墙钟分布：' + v.window_durations.map(x => `${x.cause}=${x.duration_us}µs (${(x.share*100).toFixed(1)}%)`).join(' · '));
+    const wd = el('div', 'muted', '窗口墙钟分布：' + v.window_durations.map(x => {
+      const lbl = x.syscall ? `${x.rule_id}(${x.syscall})` : x.rule_id;
+      return `${lbl}=${x.duration_us}µs (${(x.share*100).toFixed(1)}%)`;
+    }).join(' · '));
     box.appendChild(wd);
   }
 
