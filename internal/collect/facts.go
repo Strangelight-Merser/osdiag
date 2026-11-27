@@ -37,12 +37,13 @@ func (p *Probe) decodeInterval(raw []byte) error {
 		sources = []string{"raw_syscalls:sys_exit", "block:block_rq_issue", "block:block_rq_complete"}
 	case 5:
 		metric = diagnose.Reclaim
-		sources = []string{"vmscan:mm_vmscan_direct_reclaim_begin", "vmscan:mm_vmscan_direct_reclaim_end"}
+		source := "vmscan:mm_vmscan_direct_reclaim"
+		if order.Uint32(raw[20:]) == 1 {
+			source = "vmscan:mm_vmscan_memcg_reclaim"
+		}
+		sources = []string{source + "_begin", source + "_end"}
 	case 6:
 		name := currentSyscall(order.Uint32(raw[20:]))
-		if name == "" {
-			return nil
-		}
 		metric = diagnose.SyscallPrefix + name
 		sources = []string{"raw_syscalls:sys_enter", "raw_syscalls:sys_exit"}
 	case 7:
@@ -57,7 +58,10 @@ func (p *Probe) decodeInterval(raw []byte) error {
 
 func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, requests []diagnose.Span, waits []Wait) (diagnose.Facts, error) {
 	f := diagnose.Facts{SchemaVersion: diagnose.SchemaVersion, Ruleset: diagnose.Ruleset, Origin: "kernel_run", Victim: v, Window: window}
-	f.Evidence = []diagnose.Evidence{{ID: "baseline", Window: base.Window, Object: v, Metric: diagnose.Baseline, Value: base.P99, Unit: "us", Samples: base.Samples, Sources: []string{"lab:request"}}}
+	if base.Samples != 0 {
+		f.Evidence = []diagnose.Evidence{{ID: "baseline", Window: base.Window, Object: v, Metric: diagnose.Baseline, Value: base.P99, Unit: "us", Samples: base.Samples, Sources: []string{"lab:request"}}}
+		f.DataQuality = append(f.DataQuality, diagnose.Quality{Scope: "request", Status: "ok", Reasons: []string{}})
+	}
 	add := func(e diagnose.Evidence) {
 		if e.Window.EndUS <= e.Window.StartUS || e.Window.EndUS <= window.StartUS || e.Window.StartUS >= window.EndUS {
 			return
@@ -89,33 +93,10 @@ func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 		e.Object = v
 		add(e)
 	}
-	q, err := p.Quality()
-	if err != nil {
+	if err := p.windowQuality(&f); err != nil {
 		return f, err
 	}
-	sched := diagnose.Quality{Scope: "sched", Status: "ok", LostEvents: q.LostEvents, MapFull: &q.MapFull, MissingPair: &q.MissingPair, Reasons: []string{}}
-	if q.MapFull > 0 || q.MissingPair > 0 || (q.LostEvents != nil && *q.LostEvents > 0) {
-		sched.Status = "partial"
-	}
-	if q.UpdateErr+q.ReadErr+q.HistoryShort+q.Migrated+q.Unattributed > 0 {
-		sched.Status = "unavailable"
-		sched.Reasons = []string{"incomplete_scheduler_history"}
-	}
-	var counts []struct{ Lost, Missing uint64 }
-	if err := p.obj.IoQuality.Lookup(uint32(0), &counts); err != nil {
-		return f, err
-	}
-	var lost, missing uint64
-	for _, c := range counts {
-		lost += c.Lost
-		missing += c.Missing
-	}
-	block := diagnose.Quality{Scope: "block", Status: "ok", LostEvents: &lost, MissingPair: &missing, Reasons: []string{}}
-	if lost > 0 || missing > 0 {
-		block.Status = "partial"
-	}
-	f.DataQuality = []diagnose.Quality{{Scope: "request", Status: "ok", Reasons: []string{}}, sched, block}
 	p.addFaults(&f)
-	err = p.appendW2(&f)
-	return f, err
+	p.appendStacks(&f)
+	return f, nil
 }

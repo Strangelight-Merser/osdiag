@@ -27,7 +27,12 @@ var syscallNames = map[string]map[uint32]string{
 	},
 }
 
-func currentSyscall(nr uint32) string { return syscallNames[runtime.GOARCH][nr] }
+func currentSyscall(nr uint32) string {
+	if name := syscallNames[runtime.GOARCH][nr]; name != "" {
+		return name
+	}
+	return fmt.Sprintf("#%d", nr)
+}
 
 const (
 	samplingWindowUS   = 5_000_000
@@ -82,32 +87,7 @@ func (p *Probe) decodeStack(raw []byte) error {
 	return nil
 }
 
-func (p *Probe) appendW2(f *diagnose.Facts) error {
-	for i, scope := range []string{"reclaim", "syscall", "futex"} {
-		var counts []schedIoCounts
-		if err := p.obj.W2Quality.Lookup(uint32(i), &counts); err != nil {
-			return err
-		}
-		var lost, missing uint64
-		for _, c := range counts {
-			lost += c.Lost
-			missing += c.Missing
-		}
-		q := diagnose.Quality{Scope: scope, Status: "ok", Reasons: []string{}, LostEvents: &lost, MissingPair: &missing}
-		if lost+missing > 0 {
-			q.Status = "partial"
-		}
-		f.DataQuality = append(f.DataQuality, q)
-	}
-	var c schedSampleStats
-	if err := p.obj.StackStats.Lookup(uint32(0), &c); err != nil {
-		return err
-	}
-	q := diagnose.Quality{Scope: "stack", Status: "ok", Reasons: []string{}, LostEvents: &c.Lost, StackSuccess: &c.Ok, StackFailure: &c.Failed}
-	if c.Failed+c.Lost > 0 {
-		q.Status = "partial"
-	}
-	f.DataQuality = append(f.DataQuality, q)
+func (p *Probe) appendStacks(f *diagnose.Facts) {
 	for _, s := range p.samples {
 		if s.TimeUS >= f.Window.StartUS && s.TimeUS < f.Window.EndUS {
 			f.StackSamples = append(f.StackSamples, s)
@@ -122,7 +102,7 @@ func (p *Probe) appendW2(f *diagnose.Facts) error {
 			}
 		}
 	}
-	return nil
+	p.symbolize(f)
 }
 
 // Thread stat fields 10 and 12 are cumulative minor and major faults.

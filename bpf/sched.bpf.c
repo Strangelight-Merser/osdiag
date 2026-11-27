@@ -40,8 +40,9 @@ struct read_state {
     __u32 dev, bytes, ambiguous;
 };
 struct io_counts { __u64 lost, missing; };
+struct block_counts { __u64 lost, missing, read_err; };
 TABLE(reading, BPF_MAP_TYPE_ARRAY, 1, struct read_state);
-TABLE(io_quality, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct io_counts);
+TABLE(io_quality, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct block_counts);
 enum io_kind { READ_SPAN = 1, SLEEP_SPAN, BLOCK_SPAN, UNLINKED_SPAN };
 struct osdiag_io_event { __u64 start, end; __u32 kind, dev; };
 static __always_inline struct read_state *active(void)
@@ -52,11 +53,19 @@ static __always_inline struct read_state *active(void)
 static __always_inline void io_error(int missing)
 {
     __u32 zero = 0;
-    struct io_counts *c = bpf_map_lookup_elem(&io_quality, &zero);
+    struct block_counts *c = bpf_map_lookup_elem(&io_quality, &zero);
     if (c) {
         if (missing) c->missing++;
         else c->lost++;
     }
+}
+static __always_inline int block_read_failed(struct read_state *r)
+{
+    __u32 zero = 0;
+    struct block_counts *c = bpf_map_lookup_elem(&io_quality, &zero);
+    if (c) c->read_err++;
+    r->ambiguous = 1;
+    return 0;
 }
 static __always_inline void emit_io(__u64 start, __u64 end, __u32 kind, __u32 dev)
 {
@@ -103,7 +112,9 @@ int osdiag_queue(struct bpf_raw_tracepoint_args *ctx)
     struct read_state *r = active();
     if (!r || !r->enter) return 0;
     struct bio *bio = (void *)ctx->args[0];
-    if (r->bio || r->issue || (BPF_CORE_READ(bio, bi_opf) & 255) != 0) r->ambiguous = 1;
+    typeof(bio->bi_opf) op;
+    if (BPF_CORE_READ_INTO(&op, bio, bi_opf)) return block_read_failed(r);
+    if (r->bio || r->issue || (op & 255) != 0) r->ambiguous = 1;
     r->bio = (__u64)bio;
     return 0;
 }
@@ -113,16 +124,19 @@ int osdiag_issue(struct bpf_raw_tracepoint_args *ctx)
     struct read_state *r = active();
     if (!r || !r->enter || !r->bio) return 0;
     struct request *rq = (void *)ctx->args[0];
-    struct bio *bio = BPF_CORE_READ(rq, bio);
+    struct bio *bio, *tail;
+    if (BPF_CORE_READ_INTO(&bio, rq, bio)) return block_read_failed(r);
     if ((__u64)bio != r->bio) return 0;
     // Keep a known handoff distinct from a lost issue. Neither can produce
     // a block span, but only the latter increments missing_pair.
-    if ((__u32)bpf_get_current_pid_tgid() != target_tid ||
-        r->issue || bio != BPF_CORE_READ(rq, biotail))
+    struct block_device *bdev;
+    if (BPF_CORE_READ_INTO(&tail, rq, biotail) ||
+        BPF_CORE_READ_INTO(&r->bytes, rq, __data_len) ||
+        BPF_CORE_READ_INTO(&bdev, bio, bi_bdev) ||
+        BPF_CORE_READ_INTO(&r->dev, bdev, bd_dev)) return block_read_failed(r);
+    if (!selected_thread() || r->issue || bio != tail)
         r->ambiguous = 1;
     r->rq = (__u64)rq;
-    r->bytes = BPF_CORE_READ(rq, __data_len);
-    r->dev = BPF_CORE_READ(bio, bi_bdev, bd_dev);
     r->issue = bpf_ktime_get_ns();
     return 0;
 }
@@ -132,7 +146,9 @@ int osdiag_complete(struct bpf_raw_tracepoint_args *ctx)
     struct read_state *r = active();
     if (!r || !r->enter || !r->bio) return 0;
     struct request *rq = (void *)ctx->args[0];
-    if (BPF_CORE_READ(rq, bio) != (struct bio *)r->bio) return 0;
+    struct bio *bio;
+    if (BPF_CORE_READ_INTO(&bio, rq, bio)) return block_read_failed(r);
+    if (bio != (struct bio *)r->bio) return 0;
     if (r->rq != (__u64)rq || !r->issue) {
         io_error(1);
         r->ambiguous = 1;
@@ -149,9 +165,10 @@ SEC("raw_tp/block_rq_requeue")
 int osdiag_requeue(struct bpf_raw_tracepoint_args *ctx)
 {
     struct read_state *r = active();
-    if (r && r->enter && r->bio &&
-        BPF_CORE_READ((struct request *)ctx->args[0], bio) == (struct bio *)r->bio)
-        r->ambiguous = 1;
+    if (!r || !r->enter || !r->bio) return 0;
+    struct bio *bio;
+    if (BPF_CORE_READ_INTO(&bio, (struct request *)ctx->args[0], bio)) return block_read_failed(r);
+    if (bio == (struct bio *)r->bio) r->ambiguous = 1;
     return 0;
 }
 static __always_inline void end_sleep(__u32 tid, __u64 now)
@@ -275,10 +292,9 @@ struct task_struct___old { long state; } __attribute__((preserve_access_index));
 static __always_inline int runnable(struct bpf_raw_tracepoint_args *ctx,
                                     struct task_struct *prev, struct counters *c)
 {
-    // preempt=true overrides a transient sleep state. The scheduler's
-    // saved prev_state is authoritative for voluntary switches on 6.6/6.12.
+    // A pending signal can restore TASK_RUNNING after the scheduler snapshots
+    // prev_state. Read the live task state before classifying voluntary switches.
     if (ctx->args[0]) return 1;
-    if (ctx->args[3]) return 0;
     unsigned int state;
     if (bpf_core_field_exists(prev->__state)) {
         if (!bpf_core_read(&state, sizeof(state), &prev->__state))
@@ -289,7 +305,7 @@ static __always_inline int runnable(struct bpf_raw_tracepoint_args *ctx,
             return legacy == 0;
     }
     c->read_err++;
-    return 0;
+    return ctx->args[3] == 0;
 }
 SEC("raw_tp/sched_switch")
 int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
@@ -298,12 +314,18 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
     struct counters *c = stats();
     __u32 zero = 0, tid;
     if (!c) return 0;
-    c->switches++;
-    if (bpf_core_read(&tid, sizeof(tid), &next->pid)) {
+    int target_next = 0;
+    long read_failure = bpf_core_read(&tid, sizeof(tid), &next->pid);
+    if (read_failure) {
+        if (!target_pid && !target_tid) c->switches++;
         c->unattributed++;
         c->read_err++;
         tid = 0;
     } else {
+        target_next = matches(next, tid, c);
+    }
+    if (target_next || ((!target_pid && !target_tid) && !read_failure)) {
+        c->switches++;
         struct thread_count *n = bpf_map_lookup_elem(&by_tid, &tid);
         if (!n) {
             struct thread_count first = { .generation = bpf_ktime_get_ns(), .count = 1 };
@@ -323,7 +345,7 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
     if (!h) return 0;
     h->run[h->cursor++ & (HISTORY - 1)] = (struct slice){h->last, now, out};
     h->last = now;
-    if (matches(next, tid, c)) {
+    if (target_next) {
         if (pread_nr && tid == target_tid) {
             struct read_state *r = active();
             struct w2_state *w = worker_state();

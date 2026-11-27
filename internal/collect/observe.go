@@ -3,9 +3,9 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,14 +15,6 @@ import (
 type interval struct {
 	Start time.Time `json:"start"`
 	End   time.Time `json:"end"`
-}
-type thread struct {
-	TID   uint32 `json:"tid"`
-	Count uint64 `json:"switches"`
-}
-type metrics struct {
-	Switches uint64   `json:"switches"`
-	Top      []thread `json:"top_tid"`
 }
 type Quality struct {
 	Unattributed uint64  `json:"unattributed_switches"`
@@ -63,14 +55,19 @@ func (p *Probe) totals() (uint64, Quality, error) {
 func (p *Probe) Quality() (Quality, error) { _, q, err := p.totals(); return q, err }
 
 type window struct {
-	Evidence     []diagnose.Evidence    `json:"evidence,omitempty"`
-	ProbeTotals  []diagnose.Quality     `json:"probe_quality_since_attach,omitempty"`
-	StackSamples []diagnose.StackSample `json:"stack_samples,omitempty"`
-	StackFrames  map[int32][]uint64     `json:"stack_frames,omitempty"`
-	Window       interval               `json:"window"`
-	Metrics      metrics                `json:"metrics"`
-	Waits        []Wait                 `json:"runnable_waits,omitempty"`
-	Quality      Quality                `json:"data_quality"`
+	StartTimeTicks *uint64                           `json:"target_starttime_ticks,omitempty"`
+	TGID           *uint32                           `json:"tgid,omitempty"`
+	TargetExited   bool                              `json:"target_exited,omitempty"`
+	StackFrameKeys map[int32][]string                `json:"stack_frame_keys,omitempty"`
+	StackSymbols   map[string]diagnose.ResolvedFrame `json:"stack_symbols,omitempty"`
+	Evidence       []diagnose.Evidence               `json:"evidence,omitempty"`
+	ProbeTotals    []diagnose.Quality                `json:"probe_quality,omitempty"`
+	StackSamples   []diagnose.StackSample            `json:"stack_samples,omitempty"`
+	StackFrames    map[int32][]uint64                `json:"stack_frames,omitempty"`
+	Window         interval                          `json:"window"`
+	Metrics        diagnose.Scheduling               `json:"metrics"`
+	Waits          []Wait                            `json:"runnable_waits,omitempty"`
+	Quality        Quality                           `json:"data_quality"`
 }
 
 type snapshot struct {
@@ -98,23 +95,28 @@ func read(p *Probe) (snapshot, error) {
 	return s, it.Err()
 }
 
+func qualityDiff(a, b Quality) Quality {
+	delta := Quality{
+		Unattributed: b.Unattributed - a.Unattributed,
+		MapFull:      b.MapFull - a.MapFull,
+		ReadErr:      b.ReadErr - a.ReadErr,
+		UpdateErr:    b.UpdateErr - a.UpdateErr,
+		MissingPair:  b.MissingPair - a.MissingPair,
+		HistoryShort: b.HistoryShort - a.HistoryShort,
+		Migrated:     b.Migrated - a.Migrated,
+	}
+	if b.LostEvents != nil && a.LostEvents != nil {
+		lost := *b.LostEvents - *a.LostEvents
+		delta.LostEvents = &lost
+	}
+	return delta
+}
+
 func diff(old, cur snapshot, top int) window {
 	w := window{
 		Window:  interval{Start: old.at, End: cur.at},
-		Metrics: metrics{Switches: cur.total - old.total, Top: []thread{}},
-		Quality: Quality{
-			Unattributed: cur.q.Unattributed - old.q.Unattributed,
-			MapFull:      cur.q.MapFull - old.q.MapFull,
-			ReadErr:      cur.q.ReadErr - old.q.ReadErr,
-			UpdateErr:    cur.q.UpdateErr - old.q.UpdateErr,
-			MissingPair:  cur.q.MissingPair - old.q.MissingPair,
-			HistoryShort: cur.q.HistoryShort - old.q.HistoryShort,
-			Migrated:     cur.q.Migrated - old.q.Migrated,
-		},
-	}
-	if cur.q.LostEvents != nil {
-		lost := *cur.q.LostEvents - *old.q.LostEvents
-		w.Quality.LostEvents = &lost
+		Metrics: diagnose.Scheduling{Switches: cur.total - old.total, Top: []diagnose.ThreadSwitches{}},
+		Quality: qualityDiff(old.q, cur.q),
 	}
 	for id, n := range cur.threads {
 		delta := n.Count
@@ -122,7 +124,7 @@ func diff(old, cur snapshot, top int) window {
 			delta -= previous.Count
 		}
 		if delta > 0 {
-			w.Metrics.Top = append(w.Metrics.Top, thread{id, delta})
+			w.Metrics.Top = append(w.Metrics.Top, diagnose.ThreadSwitches{TID: id, Count: delta})
 		}
 	}
 	sort.Slice(w.Metrics.Top, func(i, j int) bool {
@@ -142,6 +144,26 @@ func Observe(ctx context.Context, out io.Writer, windows, top int) error {
 	return ObserveTarget(ctx, out, windows, top, 0, 0)
 }
 func ObserveTarget(ctx context.Context, out io.Writer, windows, top int, pid, tid uint32) error {
+	return ObserveWindows(ctx, out, windows, top, pid, tid, ObserveOptions{})
+}
+
+type ObserveOptions struct {
+	Diagnose bool
+	Text     bool
+	NoStack  bool
+	Save     io.Writer
+}
+
+func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, tid uint32, options ObserveOptions) error {
+	var id taskIdentity
+	var err error
+	if pid != 0 || tid != 0 {
+		id, err = readTask(pid, tid)
+		if err != nil {
+			return fmt.Errorf("read target identity: %w", err)
+		}
+		pid = id.tgid
+	}
 	p, err := start(pid, tid, tid != 0)
 	if err != nil {
 		return err
@@ -151,6 +173,12 @@ func ObserveTarget(ctx context.Context, out io.Writer, windows, top int, pid, ti
 	if err != nil {
 		return err
 	}
+	if tid != 0 {
+		if err = p.BeginWindow(); err != nil {
+			return err
+		}
+	}
+	startUS := MonoUS() - p.OriginUS
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	enc := json.NewEncoder(out)
@@ -169,40 +197,74 @@ func ObserveTarget(ctx context.Context, out io.Writer, windows, top int, pid, ti
 		if err != nil {
 			return err
 		}
+		endUS := MonoUS() - p.OriginUS
+		span := diagnose.Span{StartUS: startUS, EndUS: endUS}
+		v := diagnose.Object{}
+		if pid != 0 {
+			v.TGID = &pid
+			w.TGID = &pid
+			w.StartTimeTicks = &id.birth
+		}
 		if tid != 0 {
-			f := diagnose.Facts{Victim: diagnose.Object{TID: &tid}, Window: diagnose.Span{EndUS: MonoUS() - p.OriginUS + 1}}
-			// Drain returns completed intervals, including ones begun before the tick.
+			v.TID = &tid
+		}
+		f := diagnose.Facts{SchemaVersion: diagnose.SchemaVersion, Ruleset: diagnose.WindowRuleset, Origin: "kernel_run", Victim: v, Window: span}
+		exited, err := id.exited(tid)
+		if err != nil {
+			return err
+		}
+		if tid != 0 && !exited {
+			f, err = p.Facts(v, span, Baseline{}, nil, w.Waits)
+			if err != nil {
+				return err
+			}
 			longWaits := 0
-			for _, e := range p.intervals {
-				e.Value = e.Window.EndUS - e.Window.StartUS
-				if e.Value <= 0 {
-					continue
-				}
-				e.ID = strconv.Itoa(len(f.Evidence))
-				e.Samples = 1
-				e.Unit = "us"
-				e.Object = f.Victim
-				f.Evidence = append(f.Evidence, e)
-				if strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) && e.Value >= 10_000 {
+			for _, e := range f.Evidence {
+				if strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) && e.Value >= 10000 {
 					longWaits++
 				}
 			}
-			if longWaits >= 2 {
-				if err := p.triggerSampling(); err != nil {
+			if !options.NoStack && longWaits >= 2 {
+				if err = p.triggerSampling(); err != nil {
 					return err
 				}
 			}
-			p.addFaults(&f)
-			if err := p.appendW2(&f); err != nil {
-				return err
-			}
-			w.Evidence, w.ProbeTotals, w.StackSamples, w.StackFrames = f.Evidence, f.DataQuality, f.StackSamples, f.StackFrames
+			w.Evidence, w.ProbeTotals = f.Evidence, f.DataQuality
+			w.StackSamples, w.StackFrames = f.StackSamples, f.StackFrames
+			w.StackSymbols, w.StackFrameKeys = f.StackSymbols, f.StackFrameKeys
 			p.intervals = p.intervals[:0]
 			p.samples = p.samples[:0]
+		} else if !exited {
+			f.DataQuality = []diagnose.Quality{schedWindowQuality(w.Quality)}
 		}
-		if err := enc.Encode(w); err != nil {
+		f.Ruleset = diagnose.WindowRuleset
+		f.StartTimeTicks = w.StartTimeTicks
+		if exited {
+			// Discard the last snapshot: it may already contain a reused TID.
+			f.TargetExited = true
+			w = window{TargetExited: true, Window: w.Window, TGID: w.TGID, StartTimeTicks: w.StartTimeTicks}
+		} else {
+			f.Scheduling = &w.Metrics
+		}
+		if options.Diagnose {
+			report := diagnose.Decide(f)
+			if options.Save != nil {
+				if err = json.NewEncoder(options.Save).Encode(report); err != nil {
+					return err
+				}
+			}
+			if options.Text {
+				_, err = io.WriteString(out, diagnose.RenderWindowText(report))
+			} else {
+				err = enc.Encode(report)
+			}
+		} else {
+			err = enc.Encode(w)
+		}
+		if err != nil || exited {
 			return err
 		}
+		startUS = endUS
 		old = cur
 	}
 	return nil

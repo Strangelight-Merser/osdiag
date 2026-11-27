@@ -10,12 +10,12 @@
 - **五类典型异常全覆盖 + 异常触发短时采栈**：
   1. CPU 调度延迟与同核竞争（`sched_wakeup(_new)` + `TASK_RUNNING` 抢占切出双起点）
   2. 同步块 I/O 延迟抖动（`pread64` + 读内睡眠 + 内核 `request` 身份配对 `issue → complete`）
-  3. 内存直接回收（`mm_vmscan_direct_reclaim_begin/end` 配对 + 缺页背景）
+  3. 内存直接回收（目标 TID 全局 / memcg 回收事件配对，缺页单列为背景）
   4. 高耗时系统调用热点（ARM64 / x86_64 双架构编号映射）
   5. 锁 / futex 阻塞等待（剔除立即返回的 `EAGAIN`，仅计实际睡眠）
-  - 仅在异常窗口触发 **5 秒采栈 + 30 秒冷却**，常态热路径保持在内核有界 map 聚合，实测常态工具 CPU 仅 **0.30 ms/s**、业务 P99 变化 **+0.05%**。
+  - 仅在异常窗口触发 **5 秒采栈 + 30 秒冷却**，常态路径使用内核有界 map 聚合。四档对照可分别量化定向观测和触发采栈的增量，见[开销实测](docs/overhead-benchmark.md)。
 - **单一事实来源与确定性归因**：实时采集与离线 `osdiag replay` 共用唯一纯函数 `Decide(Facts) Report`，每条结论绑定可核验的 `evidence_ids` 与 `data_quality`（证据不足或双因同时成立直接降级返回 `insufficient_evidence`，绝不靠猜测或 LLM 幻觉定根因）。
-- **一体化 OS 教学与盲测演示台**：内置原生单页 HTML（`osdiag serve --blind`），揭晓前后端严格通过 `BlindProjection` 剥离结论字段防泄题，配套 3 份一页 OS 实验指导书（`labs/cpu.md`、`labs/io.md`、`labs/blind.md`）与 4 份真实内核录制。
+- **一体化 OS 教学与盲测演示台**：内置原生单页 HTML（`osdiag serve --blind`），揭晓前后端严格通过 `BlindProjection` 剥离结论字段防泄题，配套 3 份一页 OS 实验指导书（`labs/cpu.md`、`labs/io.md`、`labs/blind.md`）。五类异常的真实内核录制位于 `testdata/recordings/`。
 
 ## 演示视频
 
@@ -26,11 +26,15 @@
 ### 1. 内核环境预检与实时观测（目标 Linux / openEuler 24.03）
 
 ```bash
-# 检查系统架构、内核版本、/sys/kernel/btf/vmlinux、8 个关键 tracepoint 及真实 BPF 加载权限
+# 检查系统架构、内核版本、/sys/kernel/btf/vmlinux、产品 CO-RE 对象与基础、定向两档 tracepoint 挂载权限
 sudo ./dist/osdiag-linux-arm64 doctor
 
 # 实时输出每秒调度窗口 JSONL（支持 --pid / --tid 定向过滤）
 sudo ./dist/osdiag-linux-arm64 observe --windows 5 --top 5
+
+# P 为进程 PID，T 为其线程 TID。将定向观测的五个窗口存入一个新文件
+sudo ./dist/osdiag-linux-arm64 observe --pid "$P" --tid "$T" --diagnose --windows 5 --save windows.jsonl
+./dist/osdiag-linux-arm64 replay --format text windows.jsonl
 ```
 
 ### 2. 离线回放真实内核录制（免 root）
@@ -41,6 +45,7 @@ sudo ./dist/osdiag-linux-arm64 observe --windows 5 --top 5
 ./dist/osdiag-linux-arm64 replay --format md testdata/recordings/io.json
 ./dist/osdiag-linux-arm64 replay --format md testdata/recordings/futex.json
 ./dist/osdiag-linux-arm64 replay --format md testdata/recordings/syscall.json
+./dist/osdiag-linux-arm64 replay --format md testdata/recordings/reclaim.json
 ```
 
 ### 3. 启动 OS 教学盲测控制台（免 root）
@@ -49,7 +54,7 @@ sudo ./dist/osdiag-linux-arm64 observe --windows 5 --top 5
 # 盲测模式：打乱样本顺序、匿名化名称，揭晓前仅下发 Facts 事实投影
 ./labs/run blind
 
-# 教学回放模式：直接展示全部 4 份真实内核录制的微秒级时间线与锁定判定
+# 教学回放模式：展示启动器选择的 4 份真实内核录制的微秒级时间线与锁定判定
 ./labs/run replay
 ```
 浏览器打开 `http://127.0.0.1:8080`。
@@ -60,8 +65,10 @@ sudo ./dist/osdiag-linux-arm64 observe --windows 5 --top 5
 make test-smoke      # 双架构静态构建 + doctor + observe + SIGTERM 探针卸载验证
 make test-cpu        # 同核 CPU 竞争正例 vs 异核满载反例真内核实测
 make test-e2e        # 同一服务分别慢在 CPU 与块 I/O 的双场景录制与离线回放一致验证
+make test-external   # 外部进程逐窗诊断、JSONL 回放、目标退出与探针卸载
 make test-w2         # futex、syscall、reclaim 探针与短时采栈真内核验证
-make test-overhead   # 同机三档（off / steady / triggered_stack）开销实测
+make test-external   # 外部进程概览、诊断、退出检测与 JSONL 回放
+make test-overhead   # 同机四档（off / steady / targeted_no_stack / triggered_stack）开销实测
 ```
 
 ## 目录结构

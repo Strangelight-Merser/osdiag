@@ -3,7 +3,7 @@
 enum w2_kind { RECLAIM = 5, SYSCALL, FUTEX };
 struct span_ns { __u64 start, end; };
 struct w2_state {
-    __u64 reclaim, enter, asleep;
+    __u64 reclaim[2], enter, asleep;
     __u32 nr, wait, count, seen_enter;
     struct span_ns sleep[8];
 };
@@ -55,27 +55,34 @@ static __always_inline void sample(void *ctx, __u64 now)
     if (bpf_ringbuf_output(&events, &e, sizeof(e), 0)) s->lost++;
 }
 
-SEC("raw_tp/mm_vmscan_direct_reclaim_begin")
-int osdiag_reclaim_begin(struct bpf_raw_tracepoint_args *ctx)
+// Global direct reclaim and memcg reclaim can nest. Keep independent pairs.
+static __always_inline int reclaim_start(struct bpf_raw_tracepoint_args *ctx, __u32 memcg)
 {
     if (!selected_thread()) return 0;
     struct w2_state *w = worker_state();
     __u64 now = bpf_ktime_get_ns();
-    if (w && reclaim_begin(&w->reclaim, now)) pair_error(RECLAIM, 1);
+    if (w && reclaim_begin(&w->reclaim[memcg], now)) pair_error(RECLAIM, 1);
     sample(ctx, now);
     return 0;
 }
-SEC("raw_tp/mm_vmscan_direct_reclaim_end")
-int osdiag_reclaim_end(struct bpf_raw_tracepoint_args *ctx)
+static __always_inline int reclaim_finish(__u32 memcg)
 {
     if (!selected_thread()) return 0;
     struct w2_state *w = worker_state();
     if (!w) return 0;
-    __u64 start = reclaim_end(&w->reclaim);
-    if (start) emit_span(start, bpf_ktime_get_ns(), RECLAIM, 0);
+    __u64 start = reclaim_end(&w->reclaim[memcg]);
+    if (start) emit_span(start, bpf_ktime_get_ns(), RECLAIM, memcg);
     else pair_error(RECLAIM, 1);
     return 0;
 }
+SEC("raw_tp/mm_vmscan_direct_reclaim_begin")
+int osdiag_reclaim_begin(struct bpf_raw_tracepoint_args *ctx) { return reclaim_start(ctx, 0); }
+SEC("raw_tp/mm_vmscan_direct_reclaim_end")
+int osdiag_reclaim_end(struct bpf_raw_tracepoint_args *ctx) { return reclaim_finish(0); }
+SEC("raw_tp/mm_vmscan_memcg_reclaim_begin")
+int osdiag_memcg_begin(struct bpf_raw_tracepoint_args *ctx) { return reclaim_start(ctx, 1); }
+SEC("raw_tp/mm_vmscan_memcg_reclaim_end")
+int osdiag_memcg_end(struct bpf_raw_tracepoint_args *ctx) { return reclaim_finish(1); }
 
 // CO-RE resolves the native syscall's second argument on either 64-bit ABI.
 struct pt_regs___x86 { unsigned long si; } __attribute__((preserve_access_index));
