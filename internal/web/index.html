@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>osdiag · 系统异常证据链与盲测教学台</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --panel: #161d26;
+    --panel-2: #1c2531;
+    --border: #2a3646;
+    --text: #e6edf3;
+    --muted: #8b9bb0;
+    --accent: #4c9aff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+    --t-req: #58a6ff;
+    --t-runnable: #f0883e;
+    --t-peer: #e5534b;
+    --t-pread: #39c5cf;
+    --t-sleep: #a371f7;
+    --t-block: #2ea043;
+    --t-other: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 22px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 18px; letter-spacing: 0.3px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .badge {
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge.live { color: var(--ok); border-color: rgba(63,185,80,0.45); }
+  .badge.blind { color: var(--warn); border-color: rgba(210,153,34,0.5); }
+  .badge.kernel { color: var(--accent); border-color: rgba(76,154,255,0.45); }
+  select, button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    color: #0b1016;
+    font-weight: 600;
+    border-color: var(--accent);
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  main {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 18px 20px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .card h2 {
+    margin: 0 0 12px;
+    font-size: 15px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .step-tag {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .metric-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .metric-label { font-size: 12px; color: var(--muted); }
+  .metric-val { font-size: 19px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .buckets {
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    gap: 8px;
+    align-items: end;
+    height: 132px;
+    padding: 10px 6px 2px;
+    background: var(--panel-2);
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .bucket-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    height: 100%;
+    gap: 4px;
+  }
+  .bucket-bar {
+    width: 72%;
+    min-height: 4px;
+    border-radius: 4px 4px 0 0;
+    background: var(--accent);
+    transition: height 0.2s ease;
+  }
+  .bucket-bar.slow { background: var(--t-runnable); }
+  .bucket-lbl { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bucket-val { font-size: 10px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .split {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 860px) {
+    .split { grid-template-columns: 1fr; }
+  }
+  .req-list {
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .req-item {
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+  }
+  .req-item.active {
+    border-color: var(--accent);
+    background: rgba(76,154,255,0.14);
+  }
+  .req-item .top { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; }
+  .req-item .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }
+  .lane {
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    align-items: center;
+    gap: 10px;
+  }
+  .lane-name { font-size: 12px; color: var(--muted); }
+  .lane-track {
+    position: relative;
+    height: 20px;
+    background: #10161e;
+    border-radius: 4px;
+    overflow: hidden;
+    border: 1px solid #222c38;
+  }
+  .seg {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    min-width: 2px;
+    border-radius: 3px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+  }
+  th { color: var(--muted); font-weight: 600; }
+  .ev-scroll { max-height: 230px; overflow-y: auto; }
+  .quiz-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .verdict-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .verdict-box.match { border-color: rgba(63,185,80,0.6); }
+  .verdict-box.mismatch { border-color: rgba(248,81,73,0.6); }
+  pre.md {
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    color: #c9d1d9;
+    margin: 10px 0 0;
+  }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">osdiag · eBPF 证据链观测与盲测台</div>
+  <div class="badges">
+    <select id="caseSelect" aria-label="选择案例"></select>
+    <span id="modeBadge" class="badge"></span>
+    <span id="originBadge" class="badge kernel"></span>
+    <span id="blindBadge" class="badge blind" style="display:none">盲测防泄题已开启</span>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>
+      <span>1. 窗口现象概览（10 × 1 秒桶）</span>
+      <span class="step-tag">先看业务 P99 变化，不提前暴露根因</span>
+    </h2>
+    <div class="metrics-grid" id="metricsGrid"></div>
+    <div class="buckets" id="bucketsChart"></div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>2. 慢请求时间线查证</span>
+      <span class="step-tag">点选单个慢请求，核对微秒级内核事件交集</span>
+    </h2>
+    <div class="split">
+      <div>
+        <div class="muted" style="margin-bottom:6px">慢请求列表（按耗时降序，最多展示 25 条）</div>
+        <div class="req-list" id="reqList"></div>
+      </div>
+      <div>
+        <div id="timelineMeta" class="muted" style="margin-bottom:6px">请选择左侧慢请求</div>
+        <div class="timeline" id="timeline"></div>
+        <div class="ev-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>选为依据</th>
+                <th>证据 ID</th>
+                <th>指标</th>
+                <th>对象 / Peer</th>
+                <th>耗时 (µs)</th>
+                <th>来源探针</th>
+              </tr>
+            </thead>
+            <tbody id="evTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>3. 作答与揭晓锁定结论</span>
+      <span class="step-tag">盲测模式下揭晓前后端仅下发 Facts 事实投影</span>
+    </h2>
+    <div class="quiz-row" id="quizControls">
+      <label class="muted" for="guessSelect">你的判断：</label>
+      <select id="guessSelect">
+        <option value="cpu_contention">CPU 同核竞争 (cpu_contention)</option>
+        <option value="block_io">块 I/O 延迟抖动 (block_io)</option>
+        <option value="direct_reclaim">内存直接回收 (direct_reclaim)</option>
+        <option value="slow_syscall">慢系统调用热点 (slow_syscall)</option>
+        <option value="futex_wait">锁 / futex 等待 (futex_wait)</option>
+        <option value="insufficient_evidence">证据不足 / 拒判 (insufficient_evidence)</option>
+      </select>
+      <span class="muted" id="pickedCount">已勾选 0 条证据</span>
+      <button id="revealBtn" class="primary">揭晓系统判定与真值</button>
+    </div>
+    <div id="verdictArea" class="verdict-box">
+      <span class="muted">先沿时间线核对证据并选择判断，再点击“揭晓系统判定与真值”。</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>4. 数据质量审计（data_quality）</span>
+      <span class="step-tag">0 表示已测为零，null 表示不适用</span>
+    </h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Scope</th>
+          <th>Status</th>
+          <th>LostEvents</th>
+          <th>MapFull</th>
+          <th>MissingPair</th>
+          <th>Reasons</th>
+        </tr>
+      </thead>
+      <tbody id="qualityBody"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const state = {
+  cases: [],
+  current: null,
+  selectedReqIdx: 0,
+  pickedEvidence: new Set(),
+  revealed: null
+};
+
+const fmtUS = v => Number(v).toLocaleString('en-US') + ' µs';
+const fmtOpt = v => (v === null || v === undefined) ? 'null' : String(v);
+
+function fmtObj(o) {
+  if (!o) return '-';
+  const parts = [];
+  if (o.tid !== undefined) parts.push('TID ' + o.tid);
+  if (o.cpu !== undefined) parts.push('CPU ' + o.cpu);
+  if (o.device) parts.push('dev ' + o.device);
+  return parts.join(' · ') || '-';
+}
+
+async function init() {
+  const res = await fetch('/api/cases');
+  state.cases = await res.json();
+  const sel = document.getElementById('caseSelect');
+  sel.innerHTML = '';
+  state.cases.forEach(c => {
+    const opt = document.createElement('option');
+    opt.value = c.id;
+    opt.textContent = c.label;
+    sel.appendChild(opt);
+  });
+  sel.addEventListener('change', () => loadCase(sel.value));
+  document.getElementById('revealBtn').addEventListener('click', revealVerdict);
+  if (state.cases.length > 0) {
+    await loadCase(state.cases[0].id);
+  }
+}
+
+async function loadCase(id) {
+  state.pickedEvidence.clear();
+  state.selectedReqIdx = 0;
+  state.revealed = null;
+  updatePickedCount();
+  const res = await fetch('/api/case/' + encodeURIComponent(id));
+  const data = await res.json();
+  state.current = data;
+  renderHeader(data);
+  renderOverview(data);
+  renderRequests(data);
+  renderQuality(data);
+  if (data.verdict) {
+    renderVerdict(data.verdict, null);
+  } else {
+    document.getElementById('verdictArea').className = 'verdict-box';
+    document.getElementById('verdictArea').innerHTML =
+      '<span class="muted">盲测防泄题中：当前 HTTP 响应仅包含 Facts，点击上方按钮揭晓系统锁定判定。</span>';
+  }
+}
+
+function renderHeader(d) {
+  const modeBadge = document.getElementById('modeBadge');
+  modeBadge.textContent = d.mode === 'live' ? '实时采集' : '离线回放';
+  modeBadge.className = 'badge ' + (d.mode === 'live' ? 'live' : '');
+  const originBadge = document.getElementById('originBadge');
+  originBadge.textContent = d.origin === 'kernel_run' ? '真实内核采集 (kernel_run)' : '测试样例 (test_fixture)';
+  document.getElementById('blindBadge').style.display = d.blind ? 'inline-block' : 'none';
+}
+
+function renderOverview(d) {
+  const grid = document.getElementById('metricsGrid');
+  const cards = [
+    ['受害对象', fmtObj(d.victim)],
+    ['完成请求数', d.total_requests.toLocaleString('en-US')],
+    ['基线 P99', fmtUS(d.baseline_p99_us)],
+    ['当前窗口 P99', fmtUS(d.observed_p99_us)],
+    ['慢请求阈值', fmtUS(d.slow_threshold_us)],
+    ['慢请求数', String(d.slow_count)]
+  ];
+  grid.innerHTML = cards.map(([k, v]) =>
+    `<div class="metric-box"><div class="metric-label">${k}</div><div class="metric-val">${v}</div></div>`
+  ).join('');
+
+  const chart = document.getElementById('bucketsChart');
+  const maxP99 = Math.max(1, ...d.buckets.map(b => b.p99_us));
+  chart.innerHTML = d.buckets.map(b => {
+    const pct = b.count === 0 ? 0 : Math.max(6, Math.round((b.p99_us / maxP99) * 100));
+    const isSlow = d.slow_threshold_us > 0 && b.p99_us > d.slow_threshold_us;
+    return `<div class="bucket-col" title="第 ${b.index + 1} 秒: ${b.count} 请求, P99 ${b.p99_us} µs, 慢请求 ${b.slow_count}">
+      <div class="bucket-val">${b.count ? b.p99_us : '-'}</div>
+      <div class="bucket-bar ${isSlow ? 'slow' : ''}" style="height:${pct}%"></div>
+      <div class="bucket-lbl">${b.index + 1}s</div>
+    </div>`;
+  }).join('');
+}
+
+function renderRequests(d) {
+  const list = document.getElementById('reqList');
+  if (!d.slow_requests || d.slow_requests.length === 0) {
+    list.innerHTML = '<div class="muted">本窗口无越过慢阈值的请求。</div>';
+    document.getElementById('timeline').innerHTML = '';
+    document.getElementById('evTableBody').innerHTML = '';
+    return;
+  }
+  list.innerHTML = d.slow_requests.map((r, idx) =>
+    `<button class="req-item ${idx === state.selectedReqIdx ? 'active' : ''}" data-idx="${idx}">
+      <div class="top"><span>请求 #${r.id}</span><span>${fmtUS(r.duration_us)}</span></div>
+      <div class="sub">超额 +${fmtUS(r.excess_us)} · 关联事件 ${r.evidence.length} 条</div>
+    </button>`
+  ).join('');
+  list.querySelectorAll('.req-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.selectedReqIdx = Number(btn.dataset.idx);
+      renderRequests(d);
+    });
+  });
+  renderTimeline(d.slow_requests[state.selectedReqIdx]);
+}
+
+function renderTimeline(req) {
+  const spanStart = req.start_us;
+  const spanDur = Math.max(1, req.end_us - req.start_us);
+  document.getElementById('timelineMeta').textContent =
+    `请求 #${req.id} 区间 [${req.start_us}, ${req.end_us}) µs · 总耗时 ${fmtUS(req.duration_us)}（超额 +${fmtUS(req.excess_us)}）`;
+
+  const lanes = [
+    { name: '请求本身', color: 'var(--t-req)', segs: [{ start_us: req.start_us, end_us: req.end_us, label: 'request #' + req.id }] },
+    { name: 'Runnable 等待', color: 'var(--t-runnable)', segs: [] },
+    { name: '同核竞争者运行', color: 'var(--t-peer)', segs: [] },
+    { name: '同步读 pread64', color: 'var(--t-pread)', segs: [] },
+    { name: '读内睡眠', color: 'var(--t-sleep)', segs: [] },
+    { name: '块请求 I/O', color: 'var(--t-block)', segs: [] },
+    { name: '回收 / syscall / futex', color: 'var(--t-other)', segs: [] }
+  ];
+
+  req.evidence.forEach(e => {
+    const item = { start_us: e.window.start_us, end_us: e.window.end_us, label: `${e.id}: ${e.metric} (${e.value}µs)` };
+    if (e.metric === 'runnable_wakeup' || e.metric === 'runnable_preempt') lanes[1].segs.push(item);
+    else if (e.metric === 'cpu_run') lanes[2].segs.push(item);
+    else if (e.metric === 'pread64') lanes[3].segs.push(item);
+    else if (e.metric === 'pread_sleep') lanes[4].segs.push(item);
+    else if (e.metric === 'block_sync_issue_complete' || e.metric === 'unlinked_io') lanes[5].segs.push(item);
+    else lanes[6].segs.push(item);
+  });
+
+  const tl = document.getElementById('timeline');
+  tl.innerHTML = lanes.map(l => {
+    const bars = l.segs.map(s => {
+      const a = Math.max(spanStart, s.start_us);
+      const b = Math.min(req.end_us, s.end_us);
+      if (b <= a) return '';
+      const left = ((a - spanStart) / spanDur) * 100;
+      const width = Math.max(0.6, ((b - a) / spanDur) * 100);
+      return `<div class="seg" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${l.color}" title="${s.label}"></div>`;
+    }).join('');
+    return `<div class="lane"><div class="lane-name">${l.name}</div><div class="lane-track">${bars}</div></div>`;
+  }).join('');
+
+  const tbody = document.getElementById('evTableBody');
+  tbody.innerHTML = req.evidence.map(e => {
+    const checked = state.pickedEvidence.has(e.id) ? 'checked' : '';
+    const peer = e.peer ? ` → ${fmtObj(e.peer)}` : '';
+    return `<tr>
+      <td><input type="checkbox" data-ev="${e.id}" ${checked}></td>
+      <td>${e.id}</td>
+      <td>${e.metric}</td>
+      <td>${fmtObj(e.object)}${peer}</td>
+      <td>${e.value}</td>
+      <td>${(e.sources || []).join(', ')}</td>
+    </tr>`;
+  }).join('');
+  tbody.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) state.pickedEvidence.add(cb.dataset.ev);
+      else state.pickedEvidence.delete(cb.dataset.ev);
+      updatePickedCount();
+    });
+  });
+}
+
+function updatePickedCount() {
+  document.getElementById('pickedCount').textContent = `已勾选 ${state.pickedEvidence.size} 条证据`;
+}
+
+async function revealVerdict() {
+  if (!state.current) return;
+  const guess = document.getElementById('guessSelect').value;
+  const res = await fetch('/api/case/' + encodeURIComponent(state.current.id) + '/reveal', { method: 'POST' });
+  const verdict = await res.json();
+  state.revealed = verdict;
+  renderVerdict(verdict, guess);
+}
+
+function renderVerdict(v, guess) {
+  const actual = v.status === 'attributed' ? v.suspected_cause : v.status;
+  const box = document.getElementById('verdictArea');
+  let cmp = '';
+  if (guess) {
+    const hit = guess === actual;
+    box.className = 'verdict-box ' + (hit ? 'match' : 'mismatch');
+    const picked = Array.from(state.pickedEvidence);
+    const evSet = new Set(v.evidence_ids || []);
+    const evHits = picked.filter(id => evSet.has(id)).length;
+    cmp = `<div style="margin-bottom:8px;font-weight:600">
+      你的判断：<code>${guess}</code> → ${hit ? '✅ 与系统判定一致' : '❌ 与系统判定不一致'}
+      （勾选证据命中 ${evHits} / ${picked.length}）
+    </div>`;
+  } else {
+    box.className = 'verdict-box';
+  }
+  const truthLine = v.truth_cause ? ` · 注入真值：<code>${v.truth_cause}</code>` : '';
+  const reasonsLine = (v.reasons && v.reasons.length) ? ` · 原因码：<code>${v.reasons.join(', ')}</code>` : '';
+  box.innerHTML = `${cmp}
+    <div>
+      <strong>系统判定：</strong><code>${v.status}</code>
+      ${v.suspected_cause ? ` · 疑似根因：<code>${v.suspected_cause}</code>` : ''}
+      ${v.rule_id ? ` · 规则：<code>${v.rule_id}</code>` : ''}
+      ${reasonsLine}${truthLine}
+    </div>
+    <div class="muted" style="margin-top:4px">引用证据数：${(v.evidence_ids || []).length} 条</div>
+    <details style="margin-top:8px">
+      <summary class="muted" style="cursor:pointer">展开同一份 Report 渲染的 Markdown 报告</summary>
+      <pre class="md"></pre>
+    </details>`;
+  box.querySelector('pre.md').textContent = v.markdown || '';
+}
+
+function renderQuality(d) {
+  const body = document.getElementById('qualityBody');
+  body.innerHTML = (d.data_quality || []).map(q =>
+    `<tr>
+      <td>${q.scope}</td>
+      <td>${q.status}</td>
+      <td>${fmtOpt(q.lost_events)}</td>
+      <td>${fmtOpt(q.map_full)}</td>
+      <td>${fmtOpt(q.missing_pair)}</td>
+      <td>${(q.reasons && q.reasons.length) ? q.reasons.join(', ') : '-'}</td>
+    </tr>`
+  ).join('');
+}
+
+init();
+</script>
+</body>
+</html>
