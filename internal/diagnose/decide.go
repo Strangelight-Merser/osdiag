@@ -100,7 +100,8 @@ type rule struct{ id, cause, detail string }
 const CgroupThrottled = "cgroup_throttled"
 const CPUExposure = "cpu_irq_steal_exposure"
 
-var quota = rule{"cpu.cgroup_quota.v1", CgroupThrottled, ""}
+const IRQTime = "cpu_irq_steal_us"
+
 var cpu = rule{"cpu.same_core.v1", "cpu_contention", ""}
 var disk = rule{"io.sync_read.v1", "block_io", ""}
 var reclaim = rule{"memory.direct_reclaim.v1", Reclaim, ""}
@@ -109,6 +110,7 @@ var futex = rule{"futex.wait.v1", "futex_wait", ""}
 type chain struct {
 	spans []Span
 	ids   map[string]bool
+	cores map[uint32][]Span
 }
 type chains map[rule]*chain
 
@@ -128,7 +130,6 @@ func (c chains) add(r rule, s Span, ids ...string) {
 func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64) (chains, bool) {
 	c := chains{}
 	var waits, runs, reads, sleeps, blocks []Evidence
-	var throttleIDs []string
 	var runnable, linkedReads []Span
 	var syscalls []Evidence
 	ambiguous := false
@@ -144,12 +145,6 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 			continue
 		}
 		switch e.Metric {
-		case CgroupThrottled:
-			// The window counter is group-wide. Use only observed victim
-			// runnable intervals to test latency coverage.
-			if e.Value >= 10_000 {
-				throttleIDs = append(throttleIDs, e.ID)
-			}
 		case WakeWait, PreemptWait:
 			waits = append(waits, e)
 			runnable = append(runnable, s)
@@ -172,15 +167,17 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 		}
 	}
 	for _, w := range waits {
-		if len(throttleIDs) > 0 {
-			c.add(quota, req.Window.intersect(w.Window), w.ID)
-			for _, id := range throttleIDs {
-				c[quota].ids[id] = true
-			}
-		}
 		for _, run := range runs {
 			if same(w.Object.CPU, run.Object.CPU) {
-				c.add(cpu, req.Window.intersect(w.Window).intersect(run.Window), w.ID, run.ID)
+				s := req.Window.intersect(w.Window).intersect(run.Window)
+				if s.valid() {
+					c.add(cpu, s, w.ID, run.ID)
+					if c[cpu].cores == nil {
+						c[cpu].cores = map[uint32][]Span{}
+					}
+					core := *run.Object.CPU
+					c[cpu].cores[core] = append(c[cpu].cores[core], s)
+				}
 			}
 		}
 	}
@@ -217,7 +214,7 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 	var explained []Span
 	for r, chain := range c {
 		chain.spans = union(chain.spans)
-		if r == quota || (r != cpu && spanDuration(chain.spans) < specificMinimum) {
+		if r != cpu && spanDuration(chain.spans) < specificMinimum {
 			continue
 		}
 		explained = append(explained, chain.spans...)
@@ -245,9 +242,7 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 
 func (r Report) reject(code string) Report { r.Reasons = []string{code}; return r }
 
-func Decide(f Facts) Report { return guardCPU(decide(f)) }
-
-func decide(f Facts) Report {
+func Decide(f Facts) Report {
 	r := Report{Facts: f, Status: "insufficient_evidence", EvidenceIDs: []string{}, Reasons: []string{}}
 	if code := ValidateHeader(f); code != "" {
 		return r.reject(code)
@@ -285,7 +280,11 @@ func decide(f Facts) Report {
 				if e.Window != f.Window || e.Value <= 0 || e.Unit != "us" || e.Samples != 1 || len(e.Sources) == 0 {
 					return r.reject("invalid_evidence")
 				}
-				timing = append(timing, *e)
+			}
+			continue
+		case IRQTime:
+			if (e.TickUS != 0 && e.TickUS != 10000) || e.Window != f.Window || e.Value < 0 || e.Unit != "us" || e.Object.CPU == nil || e.Samples != 1 || len(e.Sources) == 0 {
+				return r.reject("invalid_evidence")
 			}
 			continue
 		case CPUExposure:
@@ -356,6 +355,7 @@ func decide(f Facts) Report {
 		ids   map[string]bool
 	}
 	totals := map[rule]*support{}
+	var occupancy []cpuSupport
 	unlinked := false
 	for _, req := range requests[first:] {
 		c, gap := requestChains(req, timing, f.Victim, 0)
@@ -373,6 +373,9 @@ func decide(f Facts) Report {
 			}
 			t := totals[rule]
 			t.count++
+			if rule == cpu {
+				occupancy = append(occupancy, cpuSupport{chain, us - minimum + 1})
+			}
 			t.ids[req.ID] = true
 			for id := range chain.ids {
 				t.ids[id] = true
@@ -406,6 +409,9 @@ func decide(f Facts) Report {
 		r.Status = "attributed"
 		r.RuleID = &w.id
 		r.SuspectedCause = &w.cause
+		if w == cpu {
+			return guardCPU(r, occupancy, (n-first)-(n-first)/5)
+		}
 		return r
 	default:
 		return r.reject("multiple_supported_causes")

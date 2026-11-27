@@ -107,7 +107,7 @@ def trial(binary, mode, directory, baseline, tid, parent):
         if mode != "off":
             args = [binary, "observe"]
             if mode in ("targeted_no_stack", "triggered_stack"):
-                args += ["--tid", str(tid)]
+                args += ["--tid", str(tid), "--diagnose", "--format", "jsonl"]
             if mode == "targeted_no_stack":
                 args.append("--no-stack")
             with log.open("w") as output:
@@ -131,7 +131,7 @@ def trial(binary, mode, directory, baseline, tid, parent):
             status = Path(f"/proc/{observer.pid}/status").read_text().splitlines()
             rss = int(next(line.split()[1] for line in status if line.startswith("VmHWM:"))) / 1024
         elapsed, n, avg, p99 = receive(parent, None, 5)
-        count = span = 0
+        count = hits = lost = failed = rejected = reports = 0
         if observer:
             # One further tick drains the last measured interval.
             time.sleep(1.1)
@@ -144,17 +144,45 @@ def trial(binary, mode, directory, baseline, tid, parent):
                                 if e.get("metric") in ("syscall:nanosleep", "syscall:clock_nanosleep"))
                 if not any(e.get("object", {}).get("tid") == tid for e in sleep_events):
                     raise RuntimeError(f"no target sleep syscall observed in {mode}")
-            samples = [s for w in windows for s in w.get("stack_samples", [])
-                       if s["kernel_id"] >= 0 or s["user_id"] >= 0]
+            samples = [(s, w.get("stack_frames", {})) for w in windows for s in w.get("stack_samples", [])]
             count = len(samples)
-            if count:
-                stamps = [s["time_us"] for s in samples]
-                span = (max(stamps) - min(stamps)) / 1e6
-            if mode == "triggered_stack" and not 4.5 <= span <= 5:
-                raise RuntimeError(f"5 s stack window not confirmed: {count} samples over {span}s")
-            if mode != "triggered_stack" and any(w.get("stack_samples") for w in windows):
-                raise RuntimeError(f"unexpected stack samples in {mode}")
-        return [cpu, rss, maps, n/elapsed, avg, p99], (elapsed, n, count, span)
+            if mode in ("targeted_no_stack", "triggered_stack"):
+                reports = len(windows)
+                rejected = sum(w["status"] == "insufficient_evidence" for w in windows)
+                quality = [q for w in windows for q in w["data_quality"]]
+                lost = sum(q.get("lost_events") or 0 for q in quality)
+                failed = sum(q.get("stack_failure", 0) for q in quality)
+                if lost:
+                    raise RuntimeError(f"{lost} lost events in {mode}")
+            controls = {(w["sampling"]["epoch"], w["sampling"]["start_us"], w["sampling"]["end_us"])
+                        for w in windows if w.get("sampling")}
+            if mode == "triggered_stack":
+                if len(controls) != 1:
+                    raise RuntimeError(f"unexpected sampling epochs: {controls}")
+                epoch, start_us, end_us = controls.pop()
+                if epoch != 1 or end_us - start_us != 5_000_000:
+                    raise RuntimeError("invalid sampling control window")
+                stamps = sorted(s["time_us"] for s, _ in samples)
+                if (any(not start_us <= stamp < end_us for stamp in stamps)
+                        or any(b - a < 100_000 for a, b in zip(stamps, stamps[1:]))):
+                    raise RuntimeError("sample outside control window or 10 Hz budget")
+                intervals = [e for w in windows for e in w["evidence"]
+                             if e["metric"] in ("syscall:nanosleep", "syscall:clock_nanosleep")
+                             and e["object"].get("tid") == tid]
+                for sample, frames in samples:
+                    if sample["reason"] != "syscall" or not any(
+                            frames.get(str(sample[k])) for k in ("kernel_id", "user_id")):
+                        continue
+                    if any(e["window"]["start_us"] <= sample["time_us"] < e["window"]["end_us"]
+                           and e["metric"] == "syscall:" + sample.get("syscall", "") for e in intervals):
+                        hits += 1
+                successes = sum(q.get("stack_success", 0) for q in quality)
+                if hits == 0 or successes + failed != 2 * count:
+                    raise RuntimeError(f"invalid stack coverage/accounting: {hits=} {count=} {successes=} {failed=}")
+                print(f"sampling epoch={epoch} start_us={start_us} end_us={end_us}")
+            elif samples or controls:
+                raise RuntimeError(f"unexpected sampling in {mode}")
+        return [cpu, rss, maps, n/elapsed, avg, p99], (elapsed, n, count, hits, lost, failed, rejected, reports)
     finally:
         if observer and observer.poll() is None:
             observer.kill()
@@ -168,7 +196,7 @@ def main():
     results = {m: [] for m in modes}
     print("kernel:", os.uname().release, os.uname().machine,
           "worker CPU:", min(os.sched_getaffinity(0)), "CLK_TCK:", os.sysconf("SC_CLK_TCK"))
-    print("round mode seconds requests stacks span_s cpu_ms/s rss_MiB map_KiB req/s mean_us p99_us")
+    print("round mode seconds requests stacks cause_hits lost helper_fail rejected reports cpu_ms/s rss_MiB map_KiB req/s mean_us p99_us")
     parent, child = multiprocessing.Pipe()
     load = multiprocessing.Process(target=worker, args=(child,))
     load.start()
@@ -180,7 +208,7 @@ def main():
                 for mode in modes[i:] + modes[:i]:
                     values, detail = trial(sys.argv[1], mode, directory, baseline, load.pid, parent)
                     results[mode].append(values)
-                    print(i+1, mode, "%.4f %d %d %.4f" % detail, *(f"{v:.4f}" for v in values))
+                    print(i+1, mode, "%.4f %d %d %d %d %d %d %d" % detail, *(f"{v:.4f}" for v in values))
     finally:
         if load.is_alive():
             parent.send("stop")

@@ -50,6 +50,7 @@ type Probe struct {
 	intervals      []diagnose.Evidence
 	slowStreak     int
 	nextSamplingUS int64
+	sampling       diagnose.SamplingWindow
 	faultPath      string
 	previousFaults faultReading
 	samples        []diagnose.StackSample

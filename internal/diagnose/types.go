@@ -16,6 +16,7 @@ type Object struct {
 }
 
 type Evidence struct {
+	TickUS  int64    `json:"tick_us,omitempty"` // resolution of each IRQ, softirq and steal counter
 	Rewoken bool     `json:"rewoken,omitempty"`
 	ID      string   `json:"id"`
 	Object  Object   `json:"object"`
@@ -78,7 +79,15 @@ type ResolvedFrame struct {
 	Status        string  `json:"status"`
 }
 
+// SamplingWindow records the successful stack-control map update on the
+// recording monotonic clock. Epoch increments after each cooldown.
+type SamplingWindow struct {
+	Epoch uint64 `json:"epoch"`
+	Span
+}
+
 type Facts struct {
+	Sampling       *SamplingWindow          `json:"sampling,omitempty"`
 	StackSymbols   map[string]ResolvedFrame `json:"stack_symbols,omitempty"`
 	StackFrameKeys map[int32][]string       `json:"stack_frame_keys,omitempty"`
 	StartTimeTicks *uint64                  `json:"target_starttime_ticks,omitempty"`

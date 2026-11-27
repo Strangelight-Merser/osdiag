@@ -55,6 +55,7 @@ func (p *Probe) totals() (uint64, Quality, error) {
 func (p *Probe) Quality() (Quality, error) { _, q, err := p.totals(); return q, err }
 
 type window struct {
+	Sampling       *diagnose.SamplingWindow          `json:"sampling,omitempty"`
 	StartTimeTicks *uint64                           `json:"target_starttime_ticks,omitempty"`
 	TGID           *uint32                           `json:"tgid,omitempty"`
 	TargetExited   bool                              `json:"target_exited,omitempty"`
@@ -261,6 +262,7 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 			}
 			f.DataQuality = append(f.DataQuality, batchQuality)
 			w.Evidence, w.ProbeTotals = f.Evidence, f.DataQuality
+			w.Sampling = f.Sampling
 			w.StackSamples, w.StackFrames = f.StackSamples, f.StackFrames
 			w.StackSymbols, w.StackFrameKeys = f.StackSymbols, f.StackFrameKeys
 			p.intervals = p.intervals[:0]

@@ -76,7 +76,10 @@ func TestRecordedCauseCoverage(t *testing.T) {
 				}
 			}
 			t.Logf("valid cause samples %d/%d; cause intervals sampled %d/%d; runnable/sleep pairs %d x %d, overlap 0 us; user EEXIST %d", hits, len(r.StackSamples), len(covered), len(causes), len(waits), len(sleeps), collisions)
-			if mode == "futex" && (hits == 0 || len(waits) == 0) {
+			if hits == 0 {
+				t.Fatalf("no nonempty %s stack in a %s interval", reason, mode)
+			}
+			if mode == "futex" && len(waits) == 0 {
 				t.Fatal("missing futex cause coverage")
 			}
 			if mode == "reclaim" && collisions >= 10 {

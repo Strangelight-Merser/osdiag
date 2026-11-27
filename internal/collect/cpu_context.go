@@ -219,6 +219,8 @@ func appendCPUContext(f *diagnose.Facts, old, cur cpuContext) {
 			continue
 		}
 		ratio := 1000 * exposed / (b.total - a.total)
+		// Linux exports /proc/stat in USER_HZ (100 on arm64 and amd64).
+		f.Evidence = append(f.Evidence, diagnose.Evidence{ID: fmt.Sprintf("cpu-irq-us-%d", cpu), Object: diagnose.Object{CPU: &cpu}, Window: f.Window, Metric: diagnose.IRQTime, TickUS: 10_000, Value: int64(exposed) * 10_000, Unit: "us", Samples: 1, Sources: []string{"proc:stat:irq+softirq+steal"}})
 		if ratio >= 100 {
 			f.Evidence = append(f.Evidence, diagnose.Evidence{ID: fmt.Sprintf("cpu-exposure-%d", cpu), Object: diagnose.Object{CPU: &cpu}, Window: f.Window, Metric: diagnose.CPUExposure, Value: int64(ratio), Unit: "permille", Samples: 1, Sources: []string{"proc:stat:irq+softirq+steal"}})
 		}
