@@ -15,6 +15,7 @@ import (
 	"osdiag/internal/collect"
 	"osdiag/internal/diagnose"
 	"osdiag/internal/doctor"
+	"osdiag/internal/explain"
 	"osdiag/internal/labsvc"
 	"osdiag/internal/web"
 )
@@ -27,11 +28,13 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file> | serve [--addr 127.0.0.1:8080] [--blind] <file...>")
+		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file> | explain [--format md|json] [--provider offline|compatible] <file> | serve [--addr 127.0.0.1:8080] [--blind] [--truth-file path] <file...>")
 	}
 	switch os.Args[1] {
 	case "serve":
 		return serve(os.Args[2:])
+	case "explain":
+		return runExplain(os.Args[2:], os.Stdout)
 	case "doctor":
 		if len(os.Args) != 2 {
 			return fmt.Errorf("usage: osdiag doctor")
@@ -130,13 +133,18 @@ func serve(args []string) error {
 	blind := fs.Bool("blind", false, "hide verdict and truth until reveal")
 	shuffle := fs.Bool("shuffle", false, "shuffle case order in blind mode")
 	truth := fs.String("truth", "", "optional ground truth cause override")
+	truthFile := fs.String("truth-file", "", "optional independent JSON map from filename to ground-truth cause")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: osdiag serve [--addr 127.0.0.1:8080] [--blind] [--shuffle] <recording.json...>")
+		return fmt.Errorf("usage: osdiag serve [--addr 127.0.0.1:8080] [--blind] [--shuffle] [--truth-file path] <recording.json...>")
 	}
-	cases, err := web.LoadFiles(fs.Args(), *blind, *truth, *shuffle)
+	truthMap, err := web.LoadTruthMap(*truthFile)
+	if err != nil {
+		return err
+	}
+	cases, err := web.LoadFiles(fs.Args(), *blind, *truth, truthMap, *shuffle)
 	if err != nil {
 		return err
 	}
@@ -158,4 +166,45 @@ func serve(args []string) error {
 		return err
 	}
 	return nil
+}
+
+func runExplain(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	format := fs.String("format", "md", "output format (md or json)")
+	provider := fs.String("provider", "offline", "explanation provider (offline or compatible)")
+	endpoint := fs.String("endpoint", os.Getenv("OSDIAG_LLM_ENDPOINT"), "OpenAI-compatible chat completions endpoint")
+	model := fs.String("model", os.Getenv("OSDIAG_LLM_MODEL"), "model name for compatible provider")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || (*format != "md" && *format != "json") || (*provider != "offline" && *provider != "compatible") {
+		return fmt.Errorf("usage: osdiag explain [--format md|json] [--provider offline|compatible] <facts_or_report.json>")
+	}
+	data, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	var facts diagnose.Facts
+	if err = json.Unmarshal(data, &facts); err != nil {
+		return fmt.Errorf("decode recording: %w", err)
+	}
+	if code := diagnose.ValidateHeader(facts); code != "" {
+		return fmt.Errorf("%s (schema_version=%d, ruleset=%q, origin=%q)", code, facts.SchemaVersion, facts.Ruleset, facts.Origin)
+	}
+	report := diagnose.Decide(facts)
+	var exp explain.Explanation
+	if *provider == "compatible" {
+		exp = explain.ExplainWithCompatible(context.Background(), report, explain.CompatibleConfig{
+			Endpoint: *endpoint,
+			APIKey:   os.Getenv("OSDIAG_LLM_API_KEY"),
+			Model:    *model,
+		})
+	} else {
+		exp = explain.Offline(report)
+	}
+	if *format == "md" {
+		_, err = io.WriteString(out, explain.RenderMarkdown(exp))
+		return err
+	}
+	return json.NewEncoder(out).Encode(exp)
 }

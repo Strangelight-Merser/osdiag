@@ -10,7 +10,7 @@ Usage: ./labs/run <cpu|io|blind|replay> [args...]
 
 Commands:
   cpu     Run live same-core vs remote-core CPU contention experiment (requires Linux root/CAP_BPF)
-  io      Run live CPU vs synchronous block I/O end-to-end experiment (requires Linux root/CAP_BPF)
+  io      Run live CPU vs synchronous block I/O end-to-end experiment (requires Linux root + loop/mount/cgroup io.max)
   blind   Launch blind-test web console on real kernel_run recordings (hides causes until reveal)
   replay  Replay bundled real recordings in browser (non-blind teaching walkthrough)
 
@@ -20,33 +20,37 @@ Env:
 EOF
 }
 
+collect_recordings() {
+  local list=()
+  for name in cpu.json io.json futex.json syscall.json reclaim.json; do
+    if [ -f "$ROOT/testdata/recordings/$name" ]; then
+      list+=("$ROOT/testdata/recordings/$name")
+    fi
+  done
+  printf '%s\n' "${list[@]}"
+}
+
 cmd="${1:-}"
 shift || true
 
 case "$cmd" in
   cpu)
-    exec "$ROOT/scripts/test_cpu_contention.sh" "$@"
+    exec bash "$ROOT/scripts/test_cpu_contention.sh" "$@"
     ;;
   io)
-    exec "$ROOT/scripts/test_cpu_io_e2e.sh" "$@"
+    exec bash "$ROOT/scripts/test_cpu_io_e2e.sh" "$@"
     ;;
   blind)
     ADDR="${ADDR:-127.0.0.1:8080}"
-    echo "[labs/run] Starting blind-test console on http://$ADDR (shuffled, verdict hidden until reveal)"
-    exec "$BIN" serve --addr "$ADDR" --blind --shuffle \
-      "$ROOT/testdata/recordings/cpu.json" \
-      "$ROOT/testdata/recordings/io.json" \
-      "$ROOT/testdata/recordings/futex.json" \
-      "$ROOT/testdata/recordings/syscall.json" "$@"
+    mapfile -t RECS < <(collect_recordings)
+    echo "[labs/run] Starting blind-test console on http://$ADDR (${#RECS[@]} recordings, verdict hidden until reveal)"
+    exec "$BIN" serve --addr "$ADDR" --blind --shuffle --truth-file "$ROOT/testdata/recordings/truth.json" "${RECS[@]}" "$@"
     ;;
   replay)
     ADDR="${ADDR:-127.0.0.1:8080}"
-    echo "[labs/run] Starting replay console on http://$ADDR"
-    exec "$BIN" serve --addr "$ADDR" \
-      "$ROOT/testdata/recordings/cpu.json" \
-      "$ROOT/testdata/recordings/io.json" \
-      "$ROOT/testdata/recordings/futex.json" \
-      "$ROOT/testdata/recordings/syscall.json" "$@"
+    mapfile -t RECS < <(collect_recordings)
+    echo "[labs/run] Starting replay console on http://$ADDR (${#RECS[@]} recordings)"
+    exec "$BIN" serve --addr "$ADDR" --truth-file "$ROOT/testdata/recordings/truth.json" "${RECS[@]}" "$@"
     ;;
   *)
     usage
