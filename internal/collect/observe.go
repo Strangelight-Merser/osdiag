@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
+
+	"osdiag/internal/diagnose"
 )
 
 type interval struct {
@@ -59,10 +63,14 @@ func (p *Probe) totals() (uint64, Quality, error) {
 func (p *Probe) Quality() (Quality, error) { _, q, err := p.totals(); return q, err }
 
 type window struct {
-	Window  interval `json:"window"`
-	Metrics metrics  `json:"metrics"`
-	Waits   []Wait   `json:"runnable_waits,omitempty"`
-	Quality Quality  `json:"data_quality"`
+	Evidence     []diagnose.Evidence    `json:"evidence,omitempty"`
+	ProbeTotals  []diagnose.Quality     `json:"probe_quality_since_attach,omitempty"`
+	StackSamples []diagnose.StackSample `json:"stack_samples,omitempty"`
+	StackFrames  map[int32][]uint64     `json:"stack_frames,omitempty"`
+	Window       interval               `json:"window"`
+	Metrics      metrics                `json:"metrics"`
+	Waits        []Wait                 `json:"runnable_waits,omitempty"`
+	Quality      Quality                `json:"data_quality"`
 }
 
 type snapshot struct {
@@ -134,7 +142,7 @@ func Observe(ctx context.Context, out io.Writer, windows, top int) error {
 	return ObserveTarget(ctx, out, windows, top, 0, 0)
 }
 func ObserveTarget(ctx context.Context, out io.Writer, windows, top int, pid, tid uint32) error {
-	p, err := Start(pid, tid)
+	p, err := start(pid, tid, tid != 0)
 	if err != nil {
 		return err
 	}
@@ -160,6 +168,37 @@ func ObserveTarget(ctx context.Context, out io.Writer, windows, top int, pid, ti
 		w.Waits, err = p.Drain()
 		if err != nil {
 			return err
+		}
+		if tid != 0 {
+			f := diagnose.Facts{Victim: diagnose.Object{TID: &tid}, Window: diagnose.Span{EndUS: MonoUS() - p.OriginUS + 1}}
+			// Drain returns completed intervals, including ones begun before the tick.
+			longWaits := 0
+			for _, e := range p.intervals {
+				e.Value = e.Window.EndUS - e.Window.StartUS
+				if e.Value <= 0 {
+					continue
+				}
+				e.ID = strconv.Itoa(len(f.Evidence))
+				e.Samples = 1
+				e.Unit = "us"
+				e.Object = f.Victim
+				f.Evidence = append(f.Evidence, e)
+				if strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) && e.Value >= 10_000 {
+					longWaits++
+				}
+			}
+			if longWaits >= 2 {
+				if err := p.triggerSampling(); err != nil {
+					return err
+				}
+			}
+			p.addFaults(&f)
+			if err := p.appendW2(&f); err != nil {
+				return err
+			}
+			w.Evidence, w.ProbeTotals, w.StackSamples, w.StackFrames = f.Evidence, f.DataQuality, f.StackSamples, f.StackFrames
+			p.intervals = p.intervals[:0]
+			p.samples = p.samples[:0]
 		}
 		if err := enc.Encode(w); err != nil {
 			return err

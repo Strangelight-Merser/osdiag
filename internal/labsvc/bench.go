@@ -97,7 +97,7 @@ func summarize(phase string, worker identity, peer *identity, requests []request
 	return r
 }
 
-func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expected uint64, period time.Duration) ([]request, []collect.Wait, error) {
+func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expected uint64, period time.Duration, baseline int64) ([]request, []collect.Wait, error) {
 	transport := &http.Transport{MaxIdleConnsPerHost: 8}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport}
@@ -165,6 +165,12 @@ func measure(ctx context.Context, s service, p *collect.Probe, endUS int64, expe
 	var drainErr error
 	for q := range samples {
 		requests = append(requests, q)
+		if baseline > 0 && drainErr == nil {
+			drainErr = p.RequestComplete(q.EndUS-q.StartUS, baseline)
+			if drainErr != nil {
+				cancel()
+			}
+		}
 		if len(requests)%128 == 0 && drainErr == nil {
 			var batch []collect.Wait
 			batch, drainErr = p.Drain()
@@ -230,7 +236,7 @@ func Bench(ctx context.Context, out io.Writer, cpu, other, rounds int, duration 
 			}
 			start := collect.MonoUS() - origin
 			end := start + duration.Microseconds()
-			requests, waits, err := measure(ctx, s, p, end, expected, 0)
+			requests, waits, err := measure(ctx, s, p, end, expected, 0, 0)
 			var busyUS int64
 			if stopBusy != nil {
 				busyUS = stopBusy()

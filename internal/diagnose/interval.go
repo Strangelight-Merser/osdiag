@@ -43,3 +43,11 @@ func without(s Span, excluded []Span) []Span {
 	}
 	return out
 }
+
+func spanDuration(spans []Span) int64 {
+	var us int64
+	for _, s := range spans {
+		us += s.duration()
+	}
+	return us
+}

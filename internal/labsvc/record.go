@@ -113,7 +113,7 @@ func Record(ctx context.Context, cpu, rounds int, dir, out string) error {
 			}
 			start := collect.MonoUS() - origin
 			window := diagnose.Span{StartUS: start, EndUS: start + 10_000_000}
-			requests, waits, err := measure(ctx, s, p, window.EndUS, compute(1, rounds), 10*time.Millisecond)
+			requests, waits, err := measure(ctx, s, p, window.EndUS, compute(1, rounds), 10*time.Millisecond, base.P99)
 			if stop != nil {
 				if e := stop(); e != nil {
 					return e

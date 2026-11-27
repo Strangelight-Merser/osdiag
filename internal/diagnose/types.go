@@ -27,23 +27,33 @@ type Evidence struct {
 	Sources []string `json:"sources"` // 如 sched:sched_switch, block:block_rq_issue, lab:request
 }
 
+type StackSample struct {
+	TimeUS   int64 `json:"time_us"`
+	KernelID int32 `json:"kernel_id"`
+	UserID   int32 `json:"user_id"`
+}
+
 type Quality struct {
-	Scope       string   `json:"scope"`        // request, sched, block, reclaim, syscall, futex
-	Status      string   `json:"status"`       // ok, partial, unavailable
-	LostEvents  *uint64  `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
-	MapFull     *uint64  `json:"map_full"`     // 仅计确认因容量满失败的插入
-	MissingPair *uint64  `json:"missing_pair"` // 在途未完请求不立即计入
-	Reasons     []string `json:"reasons"`
+	StackSuccess *uint64  `json:"stack_success,omitempty"`
+	StackFailure *uint64  `json:"stack_failure,omitempty"`
+	Scope        string   `json:"scope"`        // request, sched, block, reclaim, syscall, futex
+	Status       string   `json:"status"`       // ok, partial, unavailable
+	LostEvents   *uint64  `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
+	MapFull      *uint64  `json:"map_full"`     // 仅计确认因容量满失败的插入
+	MissingPair  *uint64  `json:"missing_pair"` // 在途未完请求不立即计入
+	Reasons      []string `json:"reasons"`
 }
 
 type Facts struct {
-	SchemaVersion uint16     `json:"schema_version"`
-	Ruleset       string     `json:"ruleset"`
-	Origin        string     `json:"origin"` // kernel_run 或 test_fixture
-	Window        Span       `json:"window"`
-	Victim        Object     `json:"victim"`
-	Evidence      []Evidence `json:"evidence"`
-	DataQuality   []Quality  `json:"data_quality"`
+	StackSamples  []StackSample      `json:"stack_samples,omitempty"`
+	StackFrames   map[int32][]uint64 `json:"stack_frames,omitempty"`
+	SchemaVersion uint16             `json:"schema_version"`
+	Ruleset       string             `json:"ruleset"`
+	Origin        string             `json:"origin"` // kernel_run 或 test_fixture
+	Window        Span               `json:"window"`
+	Victim        Object             `json:"victim"`
+	Evidence      []Evidence         `json:"evidence"`
+	DataQuality   []Quality          `json:"data_quality"`
 }
 
 type Report struct {

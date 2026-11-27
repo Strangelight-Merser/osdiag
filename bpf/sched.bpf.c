@@ -63,21 +63,31 @@ static __always_inline void emit_io(__u64 start, __u64 end, __u32 kind, __u32 de
     struct osdiag_io_event e = {start, end, kind, dev};
     if (bpf_ringbuf_output(&events, &e, sizeof(e), 0)) io_error(0);
 }
+static __always_inline int selected_thread(void)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    return (__u32)id == target_tid && (!target_pid || id >> 32 == target_pid);
+}
+#include "w2.h"
 SEC("raw_tp/sys_enter")
 int osdiag_enter(struct bpf_raw_tracepoint_args *ctx)
 {
-    if (ctx->args[1] != pread_nr || (__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    if (!selected_thread()) return 0;
+    __u64 now = bpf_ktime_get_ns();
+    sys_begin(ctx, now);
+    if (ctx->args[1] != pread_nr) return 0;
     struct read_state *r = active();
-    if (r) *r = (struct read_state){.enter = bpf_ktime_get_ns()};
+    if (r) *r = (struct read_state){.enter = now};
     return 0;
 }
 SEC("raw_tp/sys_exit")
 int osdiag_exit(struct bpf_raw_tracepoint_args *ctx)
 {
-    if ((__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    if (!selected_thread()) return 0;
+    __u64 now = bpf_ktime_get_ns();
+    sys_end(ctx, now);
     struct read_state *r = active();
     if (!r || !r->enter) return 0;
-    __u64 now = bpf_ktime_get_ns();
     emit_io(r->enter, now, READ_SPAN, 0);
     if (!r->ambiguous && r->complete && r->dev && r->bytes && ctx->args[1] == r->bytes)
         emit_io(r->issue, r->complete, BLOCK_SPAN, r->dev);
@@ -89,7 +99,7 @@ int osdiag_exit(struct bpf_raw_tracepoint_args *ctx)
 SEC("raw_tp/block_bio_queue")
 int osdiag_queue(struct bpf_raw_tracepoint_args *ctx)
 {
-    if ((__u32)bpf_get_current_pid_tgid() != target_tid) return 0;
+    if (!selected_thread()) return 0;
     struct read_state *r = active();
     if (!r || !r->enter) return 0;
     struct bio *bio = (void *)ctx->args[0];
@@ -147,6 +157,7 @@ int osdiag_requeue(struct bpf_raw_tracepoint_args *ctx)
 static __always_inline void end_sleep(__u32 tid, __u64 now)
 {
     if (!pread_nr || tid != target_tid) return;
+    futex_wake(now);
     struct read_state *r = active();
     if (r && r->enter && r->asleep) {
         emit_io(r->asleep, now, SLEEP_SPAN, 0);
@@ -315,6 +326,8 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
     if (matches(next, tid, c)) {
         if (pread_nr && tid == target_tid) {
             struct read_state *r = active();
+            struct w2_state *w = worker_state();
+            if (w && w->asleep) { w->asleep = 0; pair_error(FUTEX, 1); }
             // A switch-in without the matching wake cannot separate sleep
             // from runnable time. Discard the open interval.
             if (r && r->enter && r->asleep) {
@@ -325,10 +338,13 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
         finish(tid, now, h, c);
     }
     if (matches(prev, out, c)) {
+        if (pread_nr && out == target_tid) sample(ctx, now);
         if (runnable(ctx, prev, c)) begin(out, now, ctx->args[0] ? 3 : 2, c);
         else if (pread_nr && out == target_tid) {
             struct read_state *r = active();
             if (r && r->enter) r->asleep = now;
+            struct w2_state *w = worker_state();
+            if (w && w->wait) w->asleep = now;
         }
     }
     return 0;

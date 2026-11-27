@@ -14,7 +14,7 @@ type Baseline struct {
 	Samples uint32
 }
 
-func (p *Probe) decodeIO(raw []byte) error {
+func (p *Probe) decodeInterval(raw []byte) error {
 	order := binary.LittleEndian
 	span := diagnose.Span{StartUS: int64(order.Uint64(raw[:8])/1000) - p.OriginUS, EndUS: int64(order.Uint64(raw[8:16])/1000) - p.OriginUS}
 	var metric string
@@ -35,10 +35,23 @@ func (p *Probe) decodeIO(raw []byte) error {
 	case 4:
 		metric = diagnose.Unlinked
 		sources = []string{"raw_syscalls:sys_exit", "block:block_rq_issue", "block:block_rq_complete"}
+	case 5:
+		metric = diagnose.Reclaim
+		sources = []string{"vmscan:mm_vmscan_direct_reclaim_begin", "vmscan:mm_vmscan_direct_reclaim_end"}
+	case 6:
+		name := currentSyscall(order.Uint32(raw[20:]))
+		if name == "" {
+			return nil
+		}
+		metric = diagnose.SyscallPrefix + name
+		sources = []string{"raw_syscalls:sys_enter", "raw_syscalls:sys_exit"}
+	case 7:
+		metric = diagnose.Futex
+		sources = []string{"raw_syscalls:sys_enter", "sched:sched_switch", "sched:sched_wakeup", "raw_syscalls:sys_exit"}
 	default:
-		return fmt.Errorf("unknown I/O event")
+		return fmt.Errorf("unknown interval event")
 	}
-	p.ioEvents = append(p.ioEvents, diagnose.Evidence{Window: span, Metric: metric, Peer: peer, Sources: sources})
+	p.intervals = append(p.intervals, diagnose.Evidence{Window: span, Metric: metric, Peer: peer, Sources: sources})
 	return nil
 }
 
@@ -72,7 +85,7 @@ func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 			add(diagnose.Evidence{Object: diagnose.Object{TID: &peer, CPU: &cpu}, Window: diagnose.Span{StartUS: r.StartUS, EndUS: r.EndUS}, Metric: diagnose.CPURun, Sources: []string{"sched:sched_switch"}})
 		}
 	}
-	for _, e := range p.ioEvents {
+	for _, e := range p.intervals {
 		e.Object = v
 		add(e)
 	}
@@ -102,5 +115,7 @@ func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 		block.Status = "partial"
 	}
 	f.DataQuality = []diagnose.Quality{{Scope: "request", Status: "ok", Reasons: []string{}}, sched, block}
-	return f, nil
+	p.addFaults(&f)
+	err = p.appendW2(&f)
+	return f, err
 }
