@@ -178,6 +178,13 @@
 | `3b55be8` | 2026-11-27 | OpenAI Codex (GPT-6) + Antigravity (Gemini 4 Neon) | `docs/AUDIT-v1.md`；v1.0 RC 对抗审计（P0/P1/P2）与 v2.0 整改规划 | 待团队复核 | 核对源码行号与 openEuler 6.6 内核语义 |
 | `2a41b4e` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `internal/explain` 只读教学解释器、`internal/web` 防 XSS/8 轨/调用栈面板/50-50 盲测计分、`labs/run` 修复 | 待团队复核 | `go test` 全通 + 内置浏览器实测 5 场景防泄题、符号栈展开、50/50 计分与 `[eID]` 高亮通过 |
 | `31ffee6` | 2026-11-27 | OpenAI Codex / GPT-6 | `memcg_reclaim` 探针与 `reclaim.json`、`doctor` 实载、外部进程 `observe --diagnose`、`/proc/kallsyms`+ELF 符号化、4 档开销隔离 | 待团队复核 | `make test-smoke/e2e/w2/external/overhead`、双架构静态 ELF 与全量 `go test ./...`（合入对齐基线窗后）全部通过 |
+| `190d07f` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `docs/DESIGN.md`；更新 v2.0 实测数据、外部进程诊断与 AI 披露表 | 待团队复核 | 与 `3b55be8..582b419` 及浏览器 v2.0 实测对齐 |
+| `f26b3a7` | 2026-11-27 | OpenAI GPT Pro + Antigravity (Gemini 4 Neon) | `docs/AUDIT-GPT-PRO.md`；归档 GPT Pro 第一轮独立对抗审计（P0-01/02 与 P1-01..07） | 用户发起独立审计 | 原文归档用于 v3.0 整改追踪 |
+| `6cc0c97` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `internal/web` 复用 `ResolvedFrame`、JSONL 流式加载与 3 方盲测计分；`internal/explain` 区分 `v1`/`window.v1` | 待团队复核 | `go test -v ./internal/explain/... ./internal/web/...` 全通 |
+| `691cbf8` | 2026-11-27 | OpenAI Codex / GPT-6 | 调度提前唤醒修复、独立 syscall 归因、跨窗排空、4096 栈 map、cgroup/IRQ 采集、build-ID 映射与线程存活检查 | 待团队复核 | 全量 `go test/vet`、smoke/e2e/w2/external/cgroup 与双架构静态 ELF 全部通过 |
+| `b95f3a7` | 2026-11-27 | OpenAI GPT Pro + Antigravity (Gemini 4 Neon) | `docs/AUDIT-GPT-PRO-R2.md`；归档 GPT Pro 第二轮独立复审（79/100，R1–R7） | 用户发起独立复审 | 原文归档用于 v3.1 闭环追踪 |
+| `d629057` | 2026-11-27 | Antigravity (Gemini) | `internal/web` 原因栈覆盖口径对齐（2/16、4/10、5/22）、`nearest_unbounded` 展示、降级作用域盲测评分与 `window.v1` 渲染修复（R3/R4/R5/R7） | 已复核并单测验证 | `go vet` 与 `go test -v ./internal/web/... ./internal/explain/...` 全通 |
+| `8de247d` | 2026-11-27 | OpenAI Codex / GPT-6 | 取消无时间关联组配额唯一归因、保守上界 quota/IRQ 混淆门控、三类采栈全断言、当前版本 4 档 × 4 轮开销重测与 `cgroup_confounded.jsonl` 归档（R1/R2/R6） | 已复核全量 diff | `go vet/test`、smoke/e2e/w2/external/cgroup、16 窗开销基准与双架构静态 ELF 全部通过，BPF 零残留 |
 
 *(注：向官方 GitLab 正式提交前，须由团队成员完成代码与文档逐项审阅，并在最终版本更新“人工复核”列及 x86_64 实测结果。)*
 
