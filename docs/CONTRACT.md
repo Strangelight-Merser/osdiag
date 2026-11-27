@@ -133,7 +133,7 @@ osdiag observe --pid P --tid T --diagnose --windows 5 --format jsonl --save sess
 osdiag replay --format jsonl session.jsonl
 ```
 
-每窗使用相邻采样时刻的单调时钟区间。完成配对的证据只按与当窗的交集计时，同一因果链内重叠区间取并集。区间以完成时刻归窗，保留原始起止时间。固定 cutoff 后才读取 ringbuf，提前读到的下一窗事件按类型各暂存最多 8192 条；超限在下一窗计入 collector.lost_events。已过归属窗才读到的事件保留在本批并计入 late_events。当 cutoff 两侧的内核错误计数变化时，相邻两窗均标记质量不确定。尚未完成的调用无法参与判定，已发布的窗口不追溯重算。每条链至少达到 10 ms 且覆盖窗口时长的 20% 才成为候选。报告的 `window_durations` 提供每条链的微秒数和墙钟占比；睡眠调用本身也可能是程序有意等待。这里的结论描述线程时间花在哪里，业务请求是否变慢仍由请求级规则集 `v1` 判定。
+每窗使用相邻采样时刻的单调时钟区间。完成配对的证据只按与当窗的交集计时，同一因果链内重叠区间取并集。区间以完成时刻归窗，保留原始起止时间。固定 cutoff 后才读取 ringbuf，提前读到的下一窗事件按类型各暂存最多 8192 条；超限在下一窗计入 collector.lost_events。已过归属窗才读到的事件保留在本批并计入 late_events。当 cutoff 两侧的内核错误计数变化时，相邻两窗均标记质量不确定。尚未完成的调用无法参与判定，已发布的窗口不追溯重算。每条链至少达到 10 ms 且覆盖窗口时长的 20% 才成为候选；其中 `window.v1` 的 `slow_syscall` 仅统计单次耗时 ≥ 10 ms 的系统调用，避免高频短睡眠（如 0.5–1 ms 节奏休眠）累加误报。报告的 `window_durations` 提供每条链的微秒数和墙钟占比；无达标阻塞链时返回 `insufficient_evidence / insufficient_coverage`（无业务请求基线时不宣称应用延迟正常）。这里的结论描述线程时间花在哪里，业务请求是否变慢仍由请求级规则集 `v1` 判定。
 
 CPU、块读、回收、futex 与 syscall 的所有权及同核交集要求沿用请求级规则。先从每种 syscall 时间剔除已证实的同核 runnable 重叠，再判断独立占比。达到门槛的 I/O、回收或 futex 区间也从 syscall 耗时中剔除。若另一时段的独立 syscall 耗时仍达到门槛，多个候选共同触发 `multiple_supported_causes`。质量受损、缺配对或证据覆盖不足时输出原因码。
 

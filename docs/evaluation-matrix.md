@@ -15,8 +15,8 @@
 | healthy | 本轮采集 | v1 | normal | 1 | 1 | — | normal |
 | other_cpu | 本轮采集 | v1 | normal | 1 | 1 | — | normal |
 | cache | 本轮采集 | window.v1 | normal | 4 | 3 | unlinked_io | unlinked_io、unlinked_io、unlinked_io |
-| quota | 本轮采集 | window.v1 | cgroup_quota_confounded | 4 | 3 | cgroup_quota_confounded | cgroup_quota_confounded、cgroup_quota_confounded、cgroup_quota_confounded |
-| low_python | 本轮采集 | window.v1 | normal | 4 | 3 | slow_syscall | slow_syscall、slow_syscall、slow_syscall |
+| quota | 本轮采集 | window.v1 | cgroup_quota_confounded | 4 | 3 | missing_pair | cgroup_quota_confounded、cgroup_quota_confounded、cgroup_quota_confounded |
+| low_python | 本轮采集 | window.v1 | normal | 4 | 3 | insufficient_coverage | insufficient_coverage、insufficient_coverage、insufficient_coverage |
 
 历史正例取自 `testdata/recordings`。healthy 与 other_cpu 共用无干扰 HTTP 基线；竞争者在另一 CPU 上的线程 CPU 时间须达到 8 秒。cache 使用预热文件和普通 pread，要求目标进程读入至少 4 MiB 且物理读字节增量为零。quota 只改变目标祖先的配额。
 
@@ -31,17 +31,17 @@
 | cpu_contention | cpu_contention | 4 |
 | direct_reclaim | direct_reclaim | 1 |
 | futex_wait | futex_wait | 1 |
+| normal | insufficient_coverage | 3 |
 | normal | normal | 2 |
-| normal | slow_syscall | 3 |
 | normal | unlinked_io | 3 |
 | slow_syscall | slow_syscall | 1 |
 
 | 指标 | 本次计数与比例 |
 | --- | --- |
-| 条件准确率（非拒判中预测正确） | 10/13（76.9%） |
-| 假阳性率（全部负例中被归因） | 3/11（27.3%） |
+| 条件准确率（非拒判中预测正确） | 10/10（100.0%） |
+| 假阳性率（全部负例中被归因） | 0/11（0.0%） |
 | 有效覆盖率（正例中正确归因） | 8/8（100.0%） |
-| 拒判率（全部计分样本） | 6/19（31.6%） |
+| 拒判率（全部计分样本） | 9/19（47.4%） |
 
 健康 HTTP 须输出 normal，配额混淆须命中指定拒判原因。其余负例接受拒判，所有负例的错误归因均计入 FPR。比例仅描述上述场景和采样单位。
 
@@ -64,25 +64,24 @@
 | cpu_contention | cpu_contention | 3 |
 | direct_reclaim | direct_reclaim | 2 |
 | futex_wait | futex_wait | 2 |
-| insufficient_coverage | insufficient_coverage | 3 |
+| insufficient_coverage | insufficient_coverage | 5 |
 | irq_steal_confounded | irq_steal_confounded | 1 |
 | late_events | late_events | 1 |
 | lost_events | lost_events | 1 |
 | map_full | map_full | 1 |
 | missing_pair | missing_pair | 1 |
 | multiple_supported_causes | multiple_supported_causes | 3 |
-| normal | insufficient_coverage | 1 |
 | normal | normal | 3 |
 | slow_syscall | slow_syscall | 2 |
 
 | 边界类别 | 通过率 |
 | --- | --- |
-| healthy | 1/2（50.0%） |
+| healthy | 2/2（100.0%） |
+| expected_sleep | 2/2（100.0%） |
 | positive | 10/10（100.0%） |
 | cache_hit | 1/1（100.0%） |
 | read_eagain | 1/1（100.0%） |
 | different_cpu | 1/1（100.0%） |
-| expected_sleep | 1/1（100.0%） |
 | mixed | 3/3（100.0%） |
 | coverage | 2/2（100.0%） |
 | confounding | 2/2（100.0%） |
@@ -91,10 +90,6 @@
 
 ## 未通过项与运行证据
 
-低载 Python 每次请求睡眠 0.5 ms；各计分窗记录到的 clock_nanosleep 时长占比为 36.4%、36.6%、31.4%。探针记录耗时达到 1 ms 的调用，窗口规则将同名调用的区间取并集。
-
-- `window.v1/healthy` 期望 normal，实际 insufficient_evidence / insufficient_coverage。
-- low_python: normal → slow_syscall（3 个样本）
 
 ## 复现
 

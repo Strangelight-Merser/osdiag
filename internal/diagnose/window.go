@@ -17,11 +17,20 @@ type WindowDuration struct {
 }
 
 // A completed chain must explain >=20% of elapsed wall time and >=10ms.
+// For window.v1 slow_syscall, individual syscalls shorter than 10ms are excluded
+// so high-frequency sub-10ms pacing sleeps do not masquerade as slow syscalls.
 // Windows with no qualifying chain do not establish healthy application latency.
 func decideWindow(r Report, timing []Evidence) Report {
 	duration := r.Window.duration()
 	minimum := max(int64(10000), 1+(duration-1)/5)
-	c, gap := requestChains(Evidence{Window: r.Window}, timing, r.Victim, minimum)
+	filtered := make([]Evidence, 0, len(timing))
+	for _, e := range timing {
+		if strings.HasPrefix(e.Metric, SyscallPrefix) && e.Window.duration() < 10_000 {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	c, gap := requestChains(Evidence{Window: r.Window}, filtered, r.Victim, minimum)
 	var winners []rule
 	for rule, chain := range c {
 		us := spanDuration(union(chain.spans))

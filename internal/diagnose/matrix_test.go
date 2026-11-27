@@ -46,8 +46,16 @@ func TestFrozenValidationMatrix(t *testing.T) {
 	}
 	window := emptyWindow()
 	window.Scheduling = &Scheduling{Switches: 20, Top: []ThreadSwitches{{TID: 7, Count: 20}}}
-	run("healthy", "healthy", window, "normal", "")
+	// window.v1 has no application request baseline, so no qualifying kernel stall
+	// returns insufficient_evidence / insufficient_coverage rather than claiming healthy latency.
+	run("healthy", "healthy", window, "insufficient_evidence", "insufficient_coverage")
 	run("healthy", "healthy", fixture(100, 0), "normal", "")
+	pacing := emptyWindow()
+	for i := int64(0); i < 300; i++ {
+		start := i * 3000
+		record(&pacing, SyscallPrefix+"clock_nanosleep", pacing.Victim, Span{start, start + 1200}, "fixture:pacing")
+	}
+	run("short_sleep_pacing", "expected_sleep", pacing, "insufficient_evidence", "insufficient_coverage")
 	for _, tc := range []struct{ metric, cause string }{
 		{PreemptWait, "cpu_contention"}, {Pread, "block_io"}, {Futex, "futex_wait"}, {SyscallPrefix + "clock_nanosleep", "slow_syscall"}, {Reclaim, "direct_reclaim"},
 	} {

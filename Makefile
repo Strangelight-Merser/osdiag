@@ -59,3 +59,11 @@ test-external: build-arm64 build-amd64
 .PHONY: test-cgroup
 test-cgroup: build-arm64 build-amd64
 	docker run --rm --privileged --pid=host --cgroupns=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cgroup_cpu.sh
+
+.PHONY: test-matrix
+test-matrix: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host --cgroupns=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_kernel_matrix.sh
+
+.PHONY: test-redis
+test-redis: build-arm64 build-amd64
+	bash scripts/test_redis_intervention.sh

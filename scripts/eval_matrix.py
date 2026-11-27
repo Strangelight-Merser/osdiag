@@ -54,7 +54,7 @@ def evaluate(run, output):
     fixture = [json.loads(line.split("MATRIX ", 1)[1])
                for line in (run / "fixtures.log").read_text().splitlines() if "MATRIX {" in line]
     keys = {(r["ruleset"], r["case"]) for r in fixture}
-    if len(keys) != 27 or len(fixture) != len(keys) or any(r["origin"] != "test_fixture" for r in fixture):
+    if len(keys) != 28 or len(fixture) != len(keys) or any(r["origin"] != "test_fixture" for r in fixture):
         raise ValueError("Incomplete, duplicate or mixed frozen fixture set")
     groups = defaultdict(list)
     for r in fixture:
