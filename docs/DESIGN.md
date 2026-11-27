@@ -159,6 +159,10 @@
 | `cb7f34c` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `LICENSE` 与 `scripts/gen_ai_disclosure.sh` | 待团队复核 | 实测自动提取全部 AI 提交生成 Markdown 披露表 |
 | `90fc270` | 2026-11-27 | OpenAI Codex / GPT-6 | W2 内存回收、syscall、futex 探针、5s 短时采栈与真实录制 | 待团队复核 | `test-w2` 与回归通过，futex/syscall 命中规则，双栈 66/66 成功 |
 | `55e20d5` | 2026-11-27 | OpenAI Codex / GPT-6 | `scripts/bench_overhead.*`、`make test-overhead` 与三档开销实测 | 待团队复核 | 9 轮实测通过，常态 CPU 0.30 ms/s、P99 +0.05%，BPF 无残留 |
+| `990b2d3` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `README.md` 与 `docs/DESIGN.md` 初稿 | 待团队复核 | 与 `500d728..55e20d5` 实测数据一致 |
+| `3b55be8` | 2026-11-27 | OpenAI Codex (GPT-6) + Antigravity (Gemini 4 Neon) | `docs/AUDIT-v1.md`；v1.0 RC 对抗审计（P0/P1/P2）与 v2.0 整改规划 | 待团队复核 | 核对源码行号与 openEuler 6.6 内核语义 |
+| `2a41b4e` | 2026-11-27 | Antigravity (Gemini 4 Neon) | `internal/explain` 只读教学解释器、`internal/web` 防 XSS/8 轨/调用栈面板/50-50 盲测计分、`labs/run` 修复 | 待团队复核 | `go test` 全通 + 内置浏览器实测 5 场景防泄题、符号栈展开、50/50 计分与 `[eID]` 高亮通过 |
+| `31ffee6` | 2026-11-27 | OpenAI Codex / GPT-6 | `memcg_reclaim` 探针与 `reclaim.json`、`doctor` 实载、外部进程 `observe --diagnose`、`/proc/kallsyms`+ELF 符号化、4 档开销隔离 | 待团队复核 | `make test-smoke/e2e/w2/external/overhead`、双架构静态 ELF 与全量 `go test ./...`（合入对齐基线窗后）全部通过 |
 
 *(注：向官方 GitLab 正式提交前，须由团队成员完成代码与文档逐项审阅，并在最终版本更新“人工复核”列及 x86_64 实测结果。)*
 
