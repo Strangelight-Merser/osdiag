@@ -99,18 +99,20 @@
 
 另单独运行同核 vs 异核对照（`make test-cpu`，每阶段 10 秒）：基线 P99 **408 µs**；同核干扰（TID 21476）P99 飙升至 **4,344 µs**、注入线程覆盖 **4,992,188 / 4,992,791 µs（99.99%）** runnable 等待，并捕获 2,997 µs 无新 wakeup 抢占片段；异核干扰（CPU 3 实耗 9.978s CPU）P99 仍为 **410 µs**、重叠 **0 µs**。
 
+同核竞争与祖先配额的独立对照使用 `make test-cgroup`。在 ARM64 LinuxKit 6.12.76 上，两个进程始终绑定 CPU 2，另一进程始终不设配额。目标无限额时，三个正式 1 秒窗口均判定为同核竞争，同核占位分别为 500,826、498,061、504,019 µs。仅将目标祖先的 `cpu.max` 设为 `20000 100000` 后，三个窗口均引用配额和同核两条证据链，返回 `multiple_supported_causes`。每窗发生 10 次节流，组级节流增量分别为 602,084、597,569、594,901 µs。脚本另保留每组首个挂载预热窗。
+
 ### 5.2 futex、syscall、direct_reclaim 与短时采栈实测（`make test-w2`）
 | 场景 | 真内核结果 | 采栈结果（5s 窗 / 30s 冷却） | 录制文件 |
 |---|---|---|---|
-| futex 锁等待 | 133 请求，55 段 `futex_wait_sleep`，中位数 9.211 ms，命中 `futex.wait.v1` | 33 个双栈样本（66 成功 / 0 失败），31 个不同地址解析到符号 | [futex.json](../testdata/recordings/futex.json) |
-| 慢 syscall | 133 请求，55 段 `syscall:clock_nanosleep`，中位数 10.173 ms，命中 `syscall.slow.v1` | 33 个双栈样本（66 成功 / 0 失败），28 个不同地址解析到符号 | [syscall.json](../testdata/recordings/syscall.json) |
-| 目标线程 memcg reclaim | 132 请求，54 段 `direct_reclaim`，中位数 2.9295 ms，命中 `memory.direct_reclaim.v1` | 36 次双栈采样（52 成功 / 20 失败），45 个不同地址解析到符号 | [reclaim.json](../testdata/recordings/reclaim.json) |
+| futex 锁等待 | 133 请求，55 段 `futex_wait_sleep`，中位数 10.025 ms，命中 `futex.wait.v1` | 16 次采样，2 次在 futex 等待区间内触发并取得有效栈 | [futex.json](../testdata/recordings/futex.json) |
+| 慢 syscall | 133 请求，55 段 `syscall:clock_nanosleep`，中位数 11.735 ms，命中 `syscall.slow.v1` | 10 次采样，4 次在目标系统调用区间内触发并取得有效栈 | [syscall.json](../testdata/recordings/syscall.json) |
+| 目标线程 memcg reclaim | 132 请求，54 段 `direct_reclaim`，中位数 2.974 ms，命中 `memory.direct_reclaim.v1` | 22 次采样，5 次由直接回收触发并取得有效栈，用户栈 EEXIST 为 0 | [reclaim.json](../testdata/recordings/reclaim.json) |
 
 回收实验由目标线程同步下调私有 cgroup 的 `memory.high`，使用干净文件缓存作为可回收页。目标写入限值期间配对到 `mm_vmscan_memcg_reclaim_begin/end`，据此识别回收耗时。此次 `memory.events.high` 和 `oom_kill` 均为 0；写入限值触发的同步回收与超限分配触发的节流计数是两个观测量。
 
 ### 5.3 同机四档性能开销实测（`make test-overhead`）
 
-同一 worker 依次轮换关闭观测、系统调度聚合、定向探针关闭采栈、定向探针触发采栈。每档 4 次，单次预热 1 秒，测量 11 秒。定向两档使用同一 TID 和相同探针。启用采栈后，观察进程 CPU 从 1.36 增至 11.12 ms/s，峰值 RSS 从 77.54 增至 90.02 MiB，两档 map 记账量均为 7148.50 KiB，业务 P99 增加 0.21%。这些差值包含取栈、传输、读取、符号化及输出。四档均值、相对关闭观测的变化与 16 次原始读数见[开销基准](overhead-benchmark.md)。
+以下数据来自扩充栈 map 和新增 build-ID 采样之前的版本。同一 worker 依次轮换关闭观测、系统调度聚合、定向探针关闭采栈、定向探针触发采栈。每档 4 次，单次预热 1 秒，测量 11 秒。定向两档使用同一 TID 和相同探针。启用采栈后，观察进程 CPU 从 1.36 增至 11.12 ms/s，峰值 RSS 从 77.54 增至 90.02 MiB，两档 map 记账量均为 7148.50 KiB，业务 P99 增加 0.21%。这些差值包含取栈、传输、读取、符号化及输出。四档均值、相对关闭观测的变化与 16 次原始读数见[开销基准](overhead-benchmark.md)。
 
 ### 5.4 外部进程逐窗诊断（`make test-external`）
 

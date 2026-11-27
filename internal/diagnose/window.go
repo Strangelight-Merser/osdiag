@@ -16,43 +16,18 @@ type WindowDuration struct {
 	Share      float64 `json:"share"`
 }
 
-// Always exclude proven runnable time. In thread windows also exclude time
-// already explained by a qualifying specific cause elsewhere in this window.
-func (c chains) independentDurations(specificMinimum int64) {
-	var explained []Span
-	for rule, chain := range c {
-		chain.spans = union(chain.spans)
-		if rule == cpu || (specificMinimum > 0 && rule.cause != "slow_syscall" && spanDuration(chain.spans) >= specificMinimum) {
-			explained = append(explained, chain.spans...)
-		}
-	}
-	if len(explained) == 0 {
-		return
-	}
-	explained = union(explained)
-	for rule, chain := range c {
-		if rule.cause != "slow_syscall" {
-			continue
-		}
-		var independent []Span
-		for _, span := range chain.spans {
-			independent = append(independent, without(span, explained)...)
-		}
-		chain.spans = independent
-	}
-}
-
 // A completed chain must explain >=20% of elapsed wall time and >=10ms.
 // Windows with no qualifying chain do not establish healthy application latency.
 func decideWindow(r Report, timing []Evidence) Report {
-	c, gap := requestChains(Evidence{Window: r.Window}, timing, r.Victim)
 	duration := r.Window.duration()
 	minimum := max(int64(10000), 1+(duration-1)/5)
-	c.independentDurations(minimum)
+	c, gap := requestChains(Evidence{Window: r.Window}, timing, r.Victim, minimum)
 	var winners []rule
 	for rule, chain := range c {
-		us := spanDuration(chain.spans)
-		r.WindowDurations = append(r.WindowDurations, WindowDuration{rule.id, rule.detail, us, float64(us) / float64(duration)})
+		us := spanDuration(union(chain.spans))
+		if rule != quota {
+			r.WindowDurations = append(r.WindowDurations, WindowDuration{rule.id, rule.detail, us, float64(us) / float64(duration)})
+		}
 		if us < minimum {
 			continue
 		}

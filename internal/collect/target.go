@@ -41,6 +41,7 @@ type Wait struct {
 }
 
 type Probe struct {
+	procTarget     uint32
 	prevQuality    qualityCounters
 	kernelSymbols  []namedAddress
 	obj            schedObjects
@@ -69,6 +70,10 @@ func StartRecording(tid uint32) (*Probe, error) {
 
 func start(pid, tid uint32, record bool) (*Probe, error) {
 	p := &Probe{OriginUS: MonoUS(), stackFrames: map[int32][]uint64{}}
+	p.procTarget = tid
+	if tid == 0 {
+		p.procTarget = pid
+	}
 	spec, err := loadSched()
 	if err != nil {
 		return nil, err
@@ -163,7 +168,7 @@ func (p *Probe) Drain() ([]Wait, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(rec.RawSample) == 16 {
+		if len(rec.RawSample) == 32 {
 			if err := p.decodeStack(rec.RawSample); err != nil {
 				return nil, err
 			}

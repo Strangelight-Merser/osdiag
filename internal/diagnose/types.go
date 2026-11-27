@@ -16,6 +16,7 @@ type Object struct {
 }
 
 type Evidence struct {
+	Rewoken bool     `json:"rewoken,omitempty"`
 	ID      string   `json:"id"`
 	Object  Object   `json:"object"`
 	Peer    *Object  `json:"peer,omitempty"` // 已验证的竞争线程或设备
@@ -28,21 +29,35 @@ type Evidence struct {
 }
 
 type StackSample struct {
-	TimeUS   int64 `json:"time_us"`
-	KernelID int32 `json:"kernel_id"`
-	UserID   int32 `json:"user_id"`
+	MappingStackID *int32 `json:"mapping_stack_id,omitempty"` // capture-time build-ID stack, negative on helper failure
+	Reason         string `json:"reason,omitempty"`
+	Syscall        string `json:"syscall,omitempty"`
+	TimeUS         int64  `json:"time_us"`
+	KernelID       int32  `json:"kernel_id"`
+	UserID         int32  `json:"user_id"`
+}
+
+type CgroupCPU struct {
+	Path        string `json:"path"`
+	Max         string `json:"cpu_max,omitempty"`
+	NrThrottled uint64 `json:"nr_throttled"`
+	ThrottledUS uint64 `json:"throttled_usec"`
 }
 
 type Quality struct {
-	ReadErr      *uint64  `json:"read_err,omitempty"`
-	StackSuccess *uint64  `json:"stack_success,omitempty"`
-	StackFailure *uint64  `json:"stack_failure,omitempty"`
-	Scope        string   `json:"scope"`        // request, sched, block, reclaim, syscall, futex
-	Status       string   `json:"status"`       // ok, partial, unavailable
-	LostEvents   *uint64  `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
-	MapFull      *uint64  `json:"map_full"`     // 仅计确认因容量满失败的插入
-	MissingPair  *uint64  `json:"missing_pair"` // 在途未完请求不立即计入
-	Reasons      []string `json:"reasons"`
+	LateEvents       *uint64        `json:"late_events,omitempty"`
+	Cgroups          []CgroupCPU    `json:"cgroups,omitempty"`
+	KernelStackErrno map[int]uint64 `json:"kernel_stack_errno,omitempty"`
+	UserStackErrno   map[int]uint64 `json:"user_stack_errno,omitempty"`
+	ReadErr          *uint64        `json:"read_err,omitempty"`
+	StackSuccess     *uint64        `json:"stack_success,omitempty"`
+	StackFailure     *uint64        `json:"stack_failure,omitempty"`
+	Scope            string         `json:"scope"`        // request, sched, block, reclaim, syscall, futex
+	Status           string         `json:"status"`       // ok, partial, unavailable
+	LostEvents       *uint64        `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
+	MapFull          *uint64        `json:"map_full"`     // 仅计确认因容量满失败的插入
+	MissingPair      *uint64        `json:"missing_pair"` // 在途未完请求不立即计入
+	Reasons          []string       `json:"reasons"`
 }
 
 type ThreadSwitches struct {
@@ -54,10 +69,13 @@ type Scheduling struct {
 	Top      []ThreadSwitches `json:"top_tid"`
 }
 type ResolvedFrame struct {
-	Symbol string `json:"symbol"`
-	Module string `json:"module"`
-	Offset uint64 `json:"offset"`
-	Status string `json:"status"`
+	NearestSymbol string  `json:"nearest_symbol,omitempty"` // preceding label with unknown extent
+	BuildID       string  `json:"build_id,omitempty"`       // captured ELF generation, checked against the opened image
+	FileOffset    *uint64 `json:"file_offset,omitempty"`
+	Symbol        string  `json:"symbol"`
+	Module        string  `json:"module"`
+	Offset        uint64  `json:"offset"`
+	Status        string  `json:"status"`
 }
 
 type Facts struct {

@@ -87,7 +87,7 @@ type Report struct {
    - 仅接纳目标活动 `pread64` 内同步下发、通过内核 request 身份完整配对到 `complete` 的块请求；遇到转交 kworker、部分完成、requeue 或归属不清时，返回 `unlinked_io`。
 3. **W2 扩展三类措辞边界**：
    - `direct_reclaim`：目标 TID 慢请求内 direct reclaim 耗时足以解释延迟（缺页数仅作背景）。
-   - `slow_syscall`：按架构映射 syscall 编号，精准到“慢在某 syscall”（有更具体 I/O/回收/futex 证据时作上层证据）。
+   - `slow_syscall`：按架构映射 syscall 编号，精准到“慢在某 syscall”（每个慢请求先扣除与 CPU、已关联块读、回收和 futex 重叠的区间，再用剩余耗时检验 50% 和 80% 门槛；独立达标可与具体原因并列）。
    - `futex_wait`：仅计实际进入睡眠的 wait（排除立即返回 `EAGAIN`）；无锁拥有者证据时止于“等待 futex”，不点名持锁者。
 
 ### 6 条必测反例（验收硬指标）
@@ -133,8 +133,21 @@ osdiag observe --pid P --tid T --diagnose --windows 5 --format jsonl --save sess
 osdiag replay --format jsonl session.jsonl
 ```
 
-每窗使用相邻采样时刻的单调时钟区间。完成配对的证据只按与当窗的交集计时，同一因果链内重叠区间取并集。长时间尚未返回的 syscall 在配对完成前无法参与判定。每条链至少达到 10 ms 且覆盖窗口时长的 20% 才成为候选。报告的 `window_durations` 提供每条链的微秒数和墙钟占比；睡眠调用本身也可能是程序有意等待。这里的结论描述线程时间花在哪里，业务请求是否变慢仍由请求级规则集 `v1` 判定。
+每窗使用相邻采样时刻的单调时钟区间。完成配对的证据只按与当窗的交集计时，同一因果链内重叠区间取并集。区间以完成时刻归窗，保留原始起止时间。固定 cutoff 后才读取 ringbuf，提前读到的下一窗事件按类型各暂存最多 8192 条；超限在下一窗计入 collector.lost_events。已过归属窗才读到的事件保留在本批并计入 late_events。当 cutoff 两侧的内核错误计数变化时，相邻两窗均标记质量不确定。尚未完成的调用无法参与判定，已发布的窗口不追溯重算。每条链至少达到 10 ms 且覆盖窗口时长的 20% 才成为候选。报告的 `window_durations` 提供每条链的微秒数和墙钟占比；睡眠调用本身也可能是程序有意等待。这里的结论描述线程时间花在哪里，业务请求是否变慢仍由请求级规则集 `v1` 判定。
 
 CPU、块读、回收、futex 与 syscall 的所有权及同核交集要求沿用请求级规则。先从每种 syscall 时间剔除已证实的同核 runnable 重叠，再判断独立占比。达到门槛的 I/O、回收或 futex 区间也从 syscall 耗时中剔除。若另一时段的独立 syscall 耗时仍达到门槛，多个候选共同触发 `multiple_supported_causes`。质量受损、缺配对或证据覆盖不足时输出原因码。
 
-录制保存构成报告的输入事实，`replay` 对每条记录重新调用 `Decide`。目标的 TGID 和 `/proc/<tid>/stat` 第 22 字段 starttime 一同标识本次观测对象。目标消失、变成僵尸或身份变化时会丢弃最后一次不可靠的采集并输出终止原因 `target_exited`。在容器中使用宿主 PID 命名空间，确保传入的 ID 与内核探针所见一致。
+录制保存构成报告的输入事实，`replay` 对每条记录重新调用 `Decide`。目标的 TGID 和 `/proc/<tid>/stat` 第 22 字段 starttime 一同标识本次观测对象。指定线程退出、PID 模式下最后一个活线程退出或目标身份变化时会丢弃最后一次不可靠的采集并输出终止原因 `target_exited`。在容器中使用宿主 PID 命名空间，确保传入的 ID 与内核探针所见一致。
+
+### CPU 调度占位与配额混淆
+
+`cpu_run` 是线程连续被调度在一个 CPU 上的墙钟区间。采集器按核读取
+`/proc/stat`，当某个参与归因的 CPU 在窗口内有至少 10% 的 tick 计入
+IRQ、softirq 或 steal 时，放弃唯一 CPU 归因并引用该核的占比证据。
+
+`cgroup` 质量域保存目标及祖先的 `cpu.max` 和 `cpu.stat` 窗口增量。
+每个正的 `throttled_usec` 增量产生一条 `cgroup_throttled` 证据。单层增量
+至少 10 ms 且目标自身的 runnable 等待满足对应规则的覆盖门槛时，配额进入
+候选。组累计时间不分摊到请求或线程，不计入 `window_durations`。同核占位
+也达标时，两条证据链共同触发 `multiple_supported_causes`。组路径迁移、
+配额变化或计数器回退使该窗口的组数据不可用，并阻止唯一 CPU 归因。

@@ -14,7 +14,7 @@ build/vmlinux.h:
 	mkdir -p build
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@.tmp
 	mv $@.tmp $@
-internal/collect/sched_bpfel.go: bpf/sched.bpf.c bpf/w2.h bpf/reclaim_pair.h build/vmlinux.h internal/collect/generate.go
+internal/collect/sched_bpfel.go: bpf/sched.bpf.c bpf/w2.h bpf/reclaim_pair.h bpf/runnable_pair.h bpf/mapping.h build/vmlinux.h internal/collect/generate.go
 	go generate ./internal/collect
 dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -name '*.go') go.mod go.sum internal/web/index.html
 	mkdir -p dist
@@ -26,12 +26,13 @@ test-cpu: build-arm64 build-amd64
 
 .PHONY: test-e2e
 test-e2e: build-arm64 build-amd64
-	docker run --rm --privileged --pid=host --cgroupns=private -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_io_e2e.sh
+	docker run --rm --privileged --pid=host --cgroupns=private --tmpfs /tmp:size=512m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_io_e2e.sh
 
 .PHONY: test-w2
 test-w2: build-arm64 build-amd64
+	$(RUN) env OSDIAG_KERNEL_TEST=1 go test -count=1 -v -run TestRunnablePairTransitions ./internal/collect
 	$(RUN) go test -c -o build/w2.test ./internal/collect
-	docker run --rm --privileged --pid=host --cgroupns=private --memory=256m --memory-swap=256m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_w2_v2.sh
+	docker run --rm --privileged --pid=host --cgroupns=private --memory=256m --memory-swap=256m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash -c 'source scripts/test_w2_v2.sh; build/w2.test -test.v -test.run "^TestRecordedCauseCoverage$$"'
 
 .PHONY: test-overhead
 test-overhead: build-arm64 build-amd64
@@ -54,3 +55,7 @@ check-elf: dist/osdiag-linux-arm64 dist/osdiag-linux-amd64
 .PHONY: test-external
 test-external: build-arm64 build-amd64
 	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_external_observe.sh
+
+.PHONY: test-cgroup
+test-cgroup: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host --cgroupns=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cgroup_cpu.sh

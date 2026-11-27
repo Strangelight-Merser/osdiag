@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type taskIdentity struct {
@@ -16,7 +17,8 @@ type taskIdentity struct {
 // Select the task under its original TGID on every read, so a recycled TID
 // belonging to another thread group never matches the original task.
 func readTask(pid, tid uint32) (taskIdentity, error) {
-	if tid == 0 {
+	group := tid == 0
+	if group {
 		tid = pid
 	}
 	path := fmt.Sprintf("/proc/%d", tid)
@@ -40,20 +42,52 @@ func readTask(pid, tid uint32) (taskIdentity, error) {
 	if pid != 0 && uint32(tgid) != pid {
 		return taskIdentity{}, fmt.Errorf("TID %d belongs to TGID %d, expected %d", tid, tgid, pid)
 	}
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/stat", tgid, tid))
+	groupPath := fmt.Sprintf("/proc/%d/task", tgid)
+	birth, alive, err := taskStat(fmt.Sprintf("%s/%d/stat", groupPath, tid))
 	if err != nil {
 		return taskIdentity{}, err
+	}
+	if !alive && group {
+		tasks, err := os.ReadDir(groupPath)
+		if err != nil {
+			return taskIdentity{}, err
+		}
+		for _, task := range tasks {
+			_, live, err := taskStat(groupPath + "/" + task.Name() + "/stat")
+			if taskGone(err) {
+				continue
+			}
+			if err != nil {
+				return taskIdentity{}, err
+			}
+			if live {
+				alive = true
+				break
+			}
+		}
+	}
+	if !alive {
+		return taskIdentity{}, os.ErrNotExist
+	}
+	return taskIdentity{uint32(tgid), birth}, nil
+}
+
+func taskStat(path string) (birth uint64, alive bool, err error) {
+	stat, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false, err
 	}
 	end := strings.LastIndexByte(string(stat), ')')
 	fields := strings.Fields(string(stat[end+1:]))
 	if end < 0 || len(fields) < 20 {
-		return taskIdentity{}, fmt.Errorf("invalid task stat for TID %d", tid)
+		return 0, false, fmt.Errorf("invalid task stat in %s", path)
 	}
-	if fields[0] == "Z" || fields[0] == "X" {
-		return taskIdentity{}, os.ErrNotExist
-	}
-	birth, err := strconv.ParseUint(fields[19], 10, 64)
-	return taskIdentity{uint32(tgid), birth}, err
+	birth, err = strconv.ParseUint(fields[19], 10, 64)
+	return birth, fields[0] != "Z" && fields[0] != "X", err
+}
+
+func taskGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 func (id taskIdentity) exited(tid uint32) (bool, error) {
@@ -61,7 +95,7 @@ func (id taskIdentity) exited(tid uint32) (bool, error) {
 		return false, nil
 	}
 	cur, err := readTask(id.tgid, tid)
-	if errors.Is(err, os.ErrNotExist) {
+	if taskGone(err) {
 		return true, nil
 	}
 	if err != nil {

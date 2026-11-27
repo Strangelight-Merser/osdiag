@@ -25,6 +25,8 @@ func ValidateHeader(f Facts) string {
 
 func scopeFor(metric string) string {
 	switch {
+	case metric == CgroupThrottled:
+		return "cgroup"
 	case metric == Reclaim:
 		return "reclaim"
 	case metric == Futex:
@@ -58,7 +60,7 @@ func qualityReason(f Facts) string {
 		// Older recordings have no W2 scopes. When an active probe lost
 		// its only event, its quality still matters even without evidence.
 		switch q.Scope {
-		case "syscall", "futex", "reclaim":
+		case "syscall", "futex", "reclaim", "collector":
 			required[q.Scope] = true
 		}
 		if !required[q.Scope] {
@@ -73,6 +75,9 @@ func qualityReason(f Facts) string {
 		}
 		if q.Status != "ok" && q.Status != "partial" {
 			return "quality_unavailable"
+		}
+		if q.LateEvents != nil && *q.LateEvents > 0 {
+			return "late_events"
 		}
 		if q.MapFull != nil && *q.MapFull > 0 {
 			return "map_full"
@@ -92,6 +97,10 @@ func qualityReason(f Facts) string {
 
 type rule struct{ id, cause, detail string }
 
+const CgroupThrottled = "cgroup_throttled"
+const CPUExposure = "cpu_irq_steal_exposure"
+
+var quota = rule{"cpu.cgroup_quota.v1", CgroupThrottled, ""}
 var cpu = rule{"cpu.same_core.v1", "cpu_contention", ""}
 var disk = rule{"io.sync_read.v1", "block_io", ""}
 var reclaim = rule{"memory.direct_reclaim.v1", Reclaim, ""}
@@ -116,10 +125,12 @@ func (c chains) add(r rule, s Span, ids ...string) {
 	}
 }
 
-func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
+func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64) (chains, bool) {
 	c := chains{}
 	var waits, runs, reads, sleeps, blocks []Evidence
-	var runnable []Span
+	var throttleIDs []string
+	var runnable, linkedReads []Span
+	var syscalls []Evidence
 	ambiguous := false
 	for _, e := range all {
 		s := req.Window.intersect(e.Window)
@@ -133,6 +144,12 @@ func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
 			continue
 		}
 		switch e.Metric {
+		case CgroupThrottled:
+			// The window counter is group-wide. Use only observed victim
+			// runnable intervals to test latency coverage.
+			if e.Value >= 10_000 {
+				throttleIDs = append(throttleIDs, e.ID)
+			}
 		case WakeWait, PreemptWait:
 			waits = append(waits, e)
 			runnable = append(runnable, s)
@@ -149,12 +166,18 @@ func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
 		case Futex:
 			c.add(futex, s, e.ID)
 		default:
-			if name, ok := strings.CutPrefix(e.Metric, SyscallPrefix); ok && name != "" {
-				c.add(rule{"syscall.slow.v1", "slow_syscall", name}, s, e.ID)
+			if strings.HasPrefix(e.Metric, SyscallPrefix) && len(e.Metric) > len(SyscallPrefix) {
+				syscalls = append(syscalls, e)
 			}
 		}
 	}
 	for _, w := range waits {
+		if len(throttleIDs) > 0 {
+			c.add(quota, req.Window.intersect(w.Window), w.ID)
+			for _, id := range throttleIDs {
+				c[quota].ids[id] = true
+			}
+		}
 		for _, run := range runs {
 			if same(w.Object.CPU, run.Object.CPU) {
 				c.add(cpu, req.Window.intersect(w.Window).intersect(run.Window), w.ID, run.ID)
@@ -177,6 +200,7 @@ func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
 				}
 				for _, part := range without(s, runnable) {
 					c.add(disk, part, read.ID, sleep.ID, block.ID)
+					linkedReads = append(linkedReads, read.Window)
 				}
 			}
 		}
@@ -188,15 +212,42 @@ func requestChains(req Evidence, all []Evidence, v Object) (chains, bool) {
 	if ambiguous {
 		delete(c, disk)
 	}
-	if unlinked {
-		delete(c, rule{"syscall.slow.v1", "slow_syscall", "pread64"})
+	// Keep each syscall ID associated with its own residual interval. A
+	// completely explained wrapper cannot contribute an ID to another call.
+	var explained []Span
+	for r, chain := range c {
+		chain.spans = union(chain.spans)
+		if r == quota || (r != cpu && spanDuration(chain.spans) < specificMinimum) {
+			continue
+		}
+		explained = append(explained, chain.spans...)
+	}
+	explained = union(explained)
+	linkedReads = union(linkedReads)
+	for _, call := range syscalls {
+		name := strings.TrimPrefix(call.Metric, SyscallPrefix)
+		if name == "pread64" && unlinked {
+			continue
+		}
+		for _, part := range without(req.Window.intersect(call.Window), explained) {
+			parts := []Span{part}
+			if name == "pread64" && specificMinimum == 0 {
+				// The paired read and the generic pread trace the same call.
+				parts = without(part, linkedReads)
+			}
+			for _, residual := range parts {
+				c.add(rule{"syscall.slow.v1", "slow_syscall", name}, residual, call.ID)
+			}
+		}
 	}
 	return c, unlinked
 }
 
 func (r Report) reject(code string) Report { r.Reasons = []string{code}; return r }
 
-func Decide(f Facts) Report {
+func Decide(f Facts) Report { return guardCPU(decide(f)) }
+
+func decide(f Facts) Report {
 	r := Report{Facts: f, Status: "insufficient_evidence", EvidenceIDs: []string{}, Reasons: []string{}}
 	if code := ValidateHeader(f); code != "" {
 		return r.reject(code)
@@ -229,6 +280,19 @@ func Decide(f Facts) Report {
 		}
 		seen[e.ID] = true
 		switch e.Metric {
+		case CgroupThrottled:
+			if owned(f.Victim, e.Object) {
+				if e.Window != f.Window || e.Value <= 0 || e.Unit != "us" || e.Samples != 1 || len(e.Sources) == 0 {
+					return r.reject("invalid_evidence")
+				}
+				timing = append(timing, *e)
+			}
+			continue
+		case CPUExposure:
+			if e.Window != f.Window || e.Value < 0 || e.Value > 1000 || e.Unit != "permille" || e.Object.CPU == nil || e.Samples != 1 || len(e.Sources) == 0 {
+				return r.reject("invalid_evidence")
+			}
+			continue
 		case Baseline:
 			if owned(f.Victim, e.Object) {
 				if base != nil || e.Value <= 0 || e.Unit != "us" || e.Samples < 100 || !e.Window.valid() || e.Window.intersect(f.Window).valid() {
@@ -294,13 +358,13 @@ func Decide(f Facts) Report {
 	totals := map[rule]*support{}
 	unlinked := false
 	for _, req := range requests[first:] {
-		c, gap := requestChains(req, timing, f.Victim)
+		c, gap := requestChains(req, timing, f.Victim, 0)
 		unlinked = unlinked || gap
 		excess := req.Value - base.Value
 		minimum := excess/2 + excess%2
-		c.independentDurations(0)
+
 		for rule, chain := range c {
-			us := spanDuration(chain.spans)
+			us := spanDuration(union(chain.spans))
 			if us < minimum {
 				continue
 			}
@@ -316,26 +380,16 @@ func Decide(f Facts) Report {
 		}
 	}
 	ids := map[string]bool{}
-	var specific, generic []rule
+	var winners []rule
 	for rule, t := range totals {
-		if t.count < (n-first)-(n-first)/5 {
-			continue
-		}
-		for id := range t.ids {
-			ids[id] = true
-		}
-		if rule.cause == "slow_syscall" {
-			generic = append(generic, rule)
-		} else {
-			specific = append(specific, rule)
+		if t.count >= (n-first)-(n-first)/5 {
+			winners = append(winners, rule)
 		}
 	}
-	winners := specific
-	if len(winners) == 0 {
-		winners = generic
-	} else if len(specific) == 1 && specific[0] == cpu {
-		// A supported syscall remains a candidate absent I/O, reclaim or futex.
-		winners = append(winners, generic...)
+	for _, winner := range winners {
+		for id := range totals[winner].ids {
+			ids[id] = true
+		}
 	}
 	for id := range ids {
 		r.EvidenceIDs = append(r.EvidenceIDs, id)

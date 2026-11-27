@@ -201,17 +201,7 @@ static __always_inline int matches(struct task_struct *p, __u32 tid, struct coun
     }
     return target_pid == pid;
 }
-static __always_inline void begin(__u32 tid, __u64 now, __u32 source, struct counters *c)
-{
-    struct pending p = { .start = now, .source = source };
-    long err = bpf_map_update_elem(&pending, &tid, &p, BPF_NOEXIST);
-    if (err == -17 && source == 1) {
-        struct pending *first = bpf_map_lookup_elem(&pending, &tid);
-        if (first) first->rewoken = 1;
-    }
-    if (err && err != -17) // EEXIST: preserve the first runnable boundary
-        update_error(c, err);
-}
+#include "runnable_pair.h"
 static __always_inline int wake(struct task_struct *p)
 {
     struct counters *c = stats();
@@ -360,13 +350,25 @@ int osdiag_switch(struct bpf_raw_tracepoint_args *ctx)
         finish(tid, now, h, c);
     }
     if (matches(prev, out, c)) {
-        if (pread_nr && out == target_tid) sample(ctx, now);
-        if (runnable(ctx, prev, c)) begin(out, now, ctx->args[0] ? 3 : 2, c);
-        else if (pread_nr && out == target_tid) {
-            struct read_state *r = active();
-            if (r && r->enter) r->asleep = now;
+        int running = runnable(ctx, prev, c);
+        switch_out(out, now, running ? (ctx->args[0] ? 3 : 2) : 0, c);
+        if (pread_nr && out == target_tid) {
             struct w2_state *w = worker_state();
-            if (w && w->wait) w->asleep = now;
+            __u32 reason = SAMPLE_BACKGROUND;
+            if (!running) {
+                struct read_state *r = active();
+                if (r && r->enter) {
+                    r->asleep = now;
+                    reason = PREAD_SLEEP;
+                } else if (w && w->enter) {
+                    reason = SYSCALL_SLEEP;
+                }
+                if (w && w->wait) {
+                    w->asleep = now;
+                    reason = FUTEX_SLEEP;
+                }
+            }
+            sample(ctx, now, reason, w);
         }
     }
     return 0;
