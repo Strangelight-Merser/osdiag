@@ -8,20 +8,20 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"osdiag/internal/collect"
 )
 
 type Report struct {
-	OS          string          `json:"os"`
-	Arch        string          `json:"arch"`
-	Kernel      string          `json:"kernel"`
-	BTF         string          `json:"btf"`
-	TraceFS     string          `json:"tracefs"`
-	Tracepoints map[string]bool `json:"tracepoints"`
-	Load        string          `json:"bpf_load_unload"`
-	OK          bool            `json:"ok"`
+	OS          string            `json:"os"`
+	Arch        string            `json:"arch"`
+	Kernel      string            `json:"kernel"`
+	BTF         string            `json:"btf"`
+	TraceFS     string            `json:"tracefs"`
+	Tracepoints map[string]bool   `json:"tracepoints"`
+	Load        string            `json:"bpf_load_unload"`
+	DryRun      map[string]string `json:"dry_run_attach"`
+	OK          bool              `json:"ok"`
 }
 
 func Check() Report {
@@ -48,9 +48,10 @@ func Check() Report {
 	}
 	r.TraceFS = traceFS()
 	events := []string{
-		"sched/sched_switch", "sched/sched_wakeup",
-		"block/block_rq_issue", "block/block_rq_complete",
+		"sched/sched_switch", "sched/sched_wakeup", "sched/sched_wakeup_new", "sched/sched_migrate_task",
+		"block/block_rq_issue", "block/block_rq_complete", "block/block_bio_queue", "block/block_rq_requeue",
 		"vmscan/mm_vmscan_direct_reclaim_begin", "vmscan/mm_vmscan_direct_reclaim_end",
+		"vmscan/mm_vmscan_memcg_reclaim_begin", "vmscan/mm_vmscan_memcg_reclaim_end",
 		"raw_syscalls/sys_enter", "raw_syscalls/sys_exit",
 	}
 	for _, event := range events {
@@ -58,19 +59,25 @@ func Check() Report {
 		r.Tracepoints[event] = r.TraceFS != "" && err == nil
 		r.OK = r.OK && r.Tracepoints[event]
 	}
-	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{
-		Name:         "osdiag_check",
-		Type:         ebpf.RawTracepoint,
-		License:      "GPL",
-		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
-	})
-	if err == nil {
-		err = p.Close()
-	}
 	r.Load = "ok"
-	if err != nil {
-		r.Load = err.Error()
-		r.OK = false
+	r.DryRun = make(map[string]string)
+	for _, mode := range []string{"basic", "targeted"} {
+		var probe *collect.Probe
+		if mode == "basic" {
+			probe, err = collect.Start(0, 0)
+		} else {
+			runtime.LockOSThread()
+			probe, err = collect.StartRecording(uint32(syscall.Gettid()))
+			runtime.UnlockOSThread()
+		}
+		if err != nil {
+			r.OK = false
+			r.DryRun[mode] = err.Error()
+			r.Load = "failed"
+			continue
+		}
+		probe.Close()
+		r.DryRun[mode] = "ok"
 	}
 	r.OK = r.OK && r.OS != "" && r.Kernel != ""
 	return r

@@ -13,7 +13,7 @@ func fixture(count, slow int) Facts {
 	v := Object{TID: number(7), TGID: number(7)}
 	f := Facts{SchemaVersion: 1, Ruleset: "v1", Origin: "test_fixture", Window: Span{0, 10_000_000}, Victim: v,
 		DataQuality: []Quality{{Scope: "request", Status: "ok"}, {Scope: "sched", Status: "ok"}, {Scope: "block", Status: "ok"}}}
-	f.Evidence = []Evidence{{ID: "baseline", Object: v, Metric: Baseline, Value: 1000, Unit: "us", Samples: 100, Window: Span{0, 100000}, Sources: []string{"lab:baseline"}}}
+	f.Evidence = []Evidence{{ID: "baseline", Object: v, Metric: Baseline, Value: 1000, Unit: "us", Samples: 100, Window: Span{10_000_000, 10_100_000}, Sources: []string{"lab:baseline"}}}
 	for i := 0; i < count; i++ {
 		duration := int64(1000)
 		if i < slow {

@@ -28,7 +28,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file> | explain [--format md|json] [--provider offline|compatible] <file> | serve [--addr 127.0.0.1:8080] [--blind] [--truth-file path] <file...>")
+		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--pid P [--tid T]] [--diagnose --format text|jsonl --save file.jsonl] [--windows N] [--top N] | replay [--format json|jsonl|md|text] <file.json[l]> | explain [--format md|json] [--provider offline|compatible] <file> | serve [--addr 127.0.0.1:8080] [--blind] [--truth-file path] <file...>")
 	}
 	switch os.Args[1] {
 	case "serve":
@@ -84,6 +84,10 @@ func run() error {
 		windows := fs.Int("windows", 0, "number of one-second windows (0 until interrupted)")
 		pid := fs.Uint("pid", 0, "kernel process ID (all matching threads)")
 		tid := fs.Uint("tid", 0, "kernel thread ID")
+		diag := fs.Bool("diagnose", false, "emit per-window diagnosis for a selected PID or TID")
+		format := fs.String("format", "", "diagnosis output format (text or jsonl)")
+		save := fs.String("save", "", "write window reports to a new JSONL file")
+		noStack := fs.Bool("no-stack", false, "disable triggered sampling on the selected TID")
 		top := fs.Int("top", 5, "number of incoming thread IDs per window")
 		if err := fs.Parse(os.Args[2:]); err != nil {
 			return err
@@ -93,7 +97,27 @@ func run() error {
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		return collect.ObserveTarget(ctx, os.Stdout, *windows, *top, uint32(*pid), uint32(*tid))
+		if (*diag && *pid == 0 && *tid == 0) || (!*diag && (*save != "" || *format != "")) || (*noStack && *tid == 0) {
+			return fmt.Errorf("--diagnose requires --pid or --tid; --format and --save require --diagnose; --no-stack requires --tid")
+		}
+		if *format != "" && *format != "text" && *format != "jsonl" {
+			return fmt.Errorf("--format must be text or jsonl")
+		}
+		opt := collect.ObserveOptions{Diagnose: *diag, Text: *format != "jsonl", NoStack: *noStack}
+		if *save != "" {
+			f, err := os.OpenFile(*save, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			opt.Save = f
+			err = collect.ObserveWindows(ctx, os.Stdout, *windows, *top, uint32(*pid), uint32(*tid), opt)
+			closeErr := f.Close()
+			if err != nil {
+				return err
+			}
+			return closeErr
+		}
+		return collect.ObserveWindows(ctx, os.Stdout, *windows, *top, uint32(*pid), uint32(*tid), opt)
 	default:
 		return fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -101,30 +125,44 @@ func run() error {
 
 func replay(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
-	format := fs.String("format", "json", "output format (json or md)")
+	format := fs.String("format", "json", "output format (json, jsonl, text or md)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 || (*format != "json" && *format != "md") {
-		return fmt.Errorf("usage: osdiag replay [--format json|md] <facts_or_report.json>")
+	if fs.NArg() != 1 || (*format != "json" && *format != "md" && *format != "text" && *format != "jsonl") {
+		return fmt.Errorf("usage: osdiag replay [--format json|jsonl|text|md] <recording.json[l]>")
 	}
-	data, err := os.ReadFile(fs.Arg(0))
+	f, err := os.Open(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	var facts diagnose.Facts
-	if err = json.Unmarshal(data, &facts); err != nil {
-		return fmt.Errorf("decode recording: %w", err)
+	defer f.Close()
+	decoder, encoder := json.NewDecoder(f), json.NewEncoder(out)
+	for i := 1; ; i++ {
+		var facts diagnose.Facts
+		err = decoder.Decode(&facts)
+		if err == io.EOF && i > 1 {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("decode recording %d: %w", i, err)
+		}
+		if code := diagnose.ValidateHeader(facts); code != "" {
+			return fmt.Errorf("record %d: %s (schema_version=%d, ruleset=%q, origin=%q)", i, code, facts.SchemaVersion, facts.Ruleset, facts.Origin)
+		}
+		report := diagnose.Decide(facts)
+		switch *format {
+		case "md":
+			_, err = io.WriteString(out, diagnose.RenderMarkdown(report))
+		case "text":
+			_, err = io.WriteString(out, diagnose.RenderWindowText(report))
+		default:
+			err = encoder.Encode(report)
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if code := diagnose.ValidateHeader(facts); code != "" {
-		return fmt.Errorf("%s (schema_version=%d, ruleset=%q, origin=%q)", code, facts.SchemaVersion, facts.Ruleset, facts.Origin)
-	}
-	report := diagnose.Decide(facts)
-	if *format == "md" {
-		_, err = io.WriteString(out, diagnose.RenderMarkdown(report))
-		return err
-	}
-	return json.NewEncoder(out).Encode(report)
 }
 
 func serve(args []string) error {

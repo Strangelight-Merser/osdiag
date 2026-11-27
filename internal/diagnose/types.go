@@ -34,6 +34,7 @@ type StackSample struct {
 }
 
 type Quality struct {
+	ReadErr      *uint64  `json:"read_err,omitempty"`
 	StackSuccess *uint64  `json:"stack_success,omitempty"`
 	StackFailure *uint64  `json:"stack_failure,omitempty"`
 	Scope        string   `json:"scope"`        // request, sched, block, reclaim, syscall, futex
@@ -44,19 +45,40 @@ type Quality struct {
 	Reasons      []string `json:"reasons"`
 }
 
+type ThreadSwitches struct {
+	TID   uint32 `json:"tid"`
+	Count uint64 `json:"switches"`
+}
+type Scheduling struct {
+	Switches uint64           `json:"switches"`
+	Top      []ThreadSwitches `json:"top_tid"`
+}
+type ResolvedFrame struct {
+	Symbol string `json:"symbol"`
+	Module string `json:"module"`
+	Offset uint64 `json:"offset"`
+	Status string `json:"status"`
+}
+
 type Facts struct {
-	StackSamples  []StackSample      `json:"stack_samples,omitempty"`
-	StackFrames   map[int32][]uint64 `json:"stack_frames,omitempty"`
-	SchemaVersion uint16             `json:"schema_version"`
-	Ruleset       string             `json:"ruleset"`
-	Origin        string             `json:"origin"` // kernel_run 或 test_fixture
-	Window        Span               `json:"window"`
-	Victim        Object             `json:"victim"`
-	Evidence      []Evidence         `json:"evidence"`
-	DataQuality   []Quality          `json:"data_quality"`
+	StackSymbols   map[string]ResolvedFrame `json:"stack_symbols,omitempty"`
+	StackFrameKeys map[int32][]string       `json:"stack_frame_keys,omitempty"`
+	StartTimeTicks *uint64                  `json:"target_starttime_ticks,omitempty"`
+	TargetExited   bool                     `json:"target_exited,omitempty"`
+	Scheduling     *Scheduling              `json:"scheduling,omitempty"`
+	StackSamples   []StackSample            `json:"stack_samples,omitempty"`
+	StackFrames    map[int32][]uint64       `json:"stack_frames,omitempty"`
+	SchemaVersion  uint16                   `json:"schema_version"`
+	Ruleset        string                   `json:"ruleset"`
+	Origin         string                   `json:"origin"` // kernel_run 或 test_fixture
+	Window         Span                     `json:"window"`
+	Victim         Object                   `json:"victim"`
+	Evidence       []Evidence               `json:"evidence"`
+	DataQuality    []Quality                `json:"data_quality"`
 }
 
 type Report struct {
+	WindowDurations []WindowDuration `json:"window_durations,omitempty"`
 	Facts
 	Status         string   `json:"status"` // normal | attributed | insufficient_evidence
 	SuspectedCause *string  `json:"suspected_cause"`

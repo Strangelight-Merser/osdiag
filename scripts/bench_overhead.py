@@ -17,25 +17,27 @@ def worker(pipe):
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     block = bytes(256 * 1024)
     expected = hashlib.sha256(block).digest()
-    for duration in (1, 11):
-        if duration == 11:
-            pipe.send("ready")
-            pipe.recv()
-        latencies = []
-        start = time.monotonic_ns()
-        while time.monotonic_ns() - start < duration * 10**9:
-            begin = time.monotonic_ns()
-            digest = hashlib.sha256(block).digest()
-            if len(latencies) % 32 == 31:
-                time.sleep(.012)
-            if digest != expected:
-                raise RuntimeError("checksum mismatch")
-            latencies.append((time.monotonic_ns() - begin) / 1000)
-        elapsed = (time.monotonic_ns() - start) / 1e9
-    pipe.send("done")
-    latencies.sort()
-    n = len(latencies)
-    pipe.send((elapsed, n, statistics.mean(latencies), latencies[math.ceil(.99*n)-1]))
+    # Keep the same OS thread alive for every mode, including the final drain.
+    while pipe.recv() == "warmup":
+        for duration in (1, 11):
+            if duration == 11:
+                pipe.send("ready")
+                pipe.recv()
+            latencies = []
+            start = time.monotonic_ns()
+            while time.monotonic_ns() - start < duration * 10**9:
+                begin = time.monotonic_ns()
+                digest = hashlib.sha256(block).digest()
+                if len(latencies) % 32 == 31:
+                    time.sleep(.012)
+                if digest != expected:
+                    raise RuntimeError("checksum mismatch")
+                latencies.append((time.monotonic_ns() - begin) / 1000)
+            elapsed = (time.monotonic_ns() - start) / 1e9
+        pipe.send("done")
+        latencies.sort()
+        n = len(latencies)
+        pipe.send((elapsed, n, statistics.mean(latencies), latencies[math.ceil(.99*n)-1]))
 
 
 def objects(kind):
@@ -60,7 +62,10 @@ def check_cleanup(before):
         except RuntimeError:
             pass
         time.sleep(.1)
-    raise RuntimeError("BPF program/link/map inventory did not return to baseline")
+    after = inventory()
+    changes = {k: {"added": sorted(after[k]-before[k]), "removed": sorted(before[k]-after[k])}
+               for k in before if before[k] != after[k]}
+    raise RuntimeError(f"BPF program/link/map inventory did not return to baseline: {changes}")
 
 
 def map_kib(pid):
@@ -92,20 +97,19 @@ def receive(pipe, expected, timeout):
     return value
 
 
-def trial(binary, mode, directory, baseline):
-    parent, child = multiprocessing.Pipe()
-    load = multiprocessing.Process(target=worker, args=(child,))
+def trial(binary, mode, directory, baseline, tid, parent):
     observer = None
     log = Path(directory) / "windows"
-    load.start()
-    child.close()
     try:
+        parent.send("warmup")
         receive(parent, "ready", 5)
         cpu = rss = maps = 0
         if mode != "off":
             args = [binary, "observe"]
-            if mode == "triggered_stack":
-                args += ["--tid", str(load.pid)]
+            if mode in ("targeted_no_stack", "triggered_stack"):
+                args += ["--tid", str(tid)]
+            if mode == "targeted_no_stack":
+                args.append("--no-stack")
             with log.open("w") as output:
                 observer = subprocess.Popen(args, stdout=output)
             for _ in range(100):
@@ -135,6 +139,11 @@ def trial(binary, mode, directory, baseline):
             if observer.wait(timeout=5):
                 raise RuntimeError("observer shutdown failed")
             windows = [json.loads(line) for line in log.read_text().splitlines()]
+            if mode in ("targeted_no_stack", "triggered_stack"):
+                sleep_events = (e for w in windows for e in w.get("evidence", [])
+                                if e.get("metric") in ("syscall:nanosleep", "syscall:clock_nanosleep"))
+                if not any(e.get("object", {}).get("tid") == tid for e in sleep_events):
+                    raise RuntimeError(f"no target sleep syscall observed in {mode}")
             samples = [s for w in windows for s in w.get("stack_samples", [])
                        if s["kernel_id"] >= 0 or s["user_id"] >= 0]
             count = len(samples)
@@ -143,41 +152,57 @@ def trial(binary, mode, directory, baseline):
                 span = (max(stamps) - min(stamps)) / 1e6
             if mode == "triggered_stack" and not 4.5 <= span <= 5:
                 raise RuntimeError(f"5 s stack window not confirmed: {count} samples over {span}s")
-            if mode == "steady" and (count or any(w.get("stack_samples") for w in windows)):
-                raise RuntimeError("unexpected steady stack samples")
+            if mode != "triggered_stack" and any(w.get("stack_samples") for w in windows):
+                raise RuntimeError(f"unexpected stack samples in {mode}")
         return [cpu, rss, maps, n/elapsed, avg, p99], (elapsed, n, count, span)
     finally:
         if observer and observer.poll() is None:
             observer.kill()
             observer.wait()
-        if load.is_alive():
-            load.terminate()
-        load.join()
-        parent.close()
         check_cleanup(baseline)
 
 
 def main():
     baseline = inventory()
-    modes = ["off", "steady", "triggered_stack"]
+    modes = ["off", "steady", "targeted_no_stack", "triggered_stack"]
     results = {m: [] for m in modes}
     print("kernel:", os.uname().release, os.uname().machine,
           "worker CPU:", min(os.sched_getaffinity(0)), "CLK_TCK:", os.sysconf("SC_CLK_TCK"))
     print("round mode seconds requests stacks span_s cpu_ms/s rss_MiB map_KiB req/s mean_us p99_us")
-    with tempfile.TemporaryDirectory() as directory:
-        for i in range(3):
-            for mode in modes[i:] + modes[:i]:
-                values, detail = trial(sys.argv[1], mode, directory, baseline)
-                results[mode].append(values)
-                print(i+1, mode, "%.4f %d %d %.4f" % detail, *(f"{v:.4f}" for v in values))
+    parent, child = multiprocessing.Pipe()
+    load = multiprocessing.Process(target=worker, args=(child,))
+    load.start()
+    child.close()
+    try:
+        print("worker TID:", load.pid)
+        with tempfile.TemporaryDirectory() as directory:
+            for i in range(len(modes)):
+                for mode in modes[i:] + modes[:i]:
+                    values, detail = trial(sys.argv[1], mode, directory, baseline, load.pid, parent)
+                    results[mode].append(values)
+                    print(i+1, mode, "%.4f %d %d %.4f" % detail, *(f"{v:.4f}" for v in values))
+    finally:
+        if load.is_alive():
+            parent.send("stop")
+            load.join(timeout=1)
+        if load.is_alive():
+            load.terminate()
+        load.join()
+        parent.close()
     means = {m: list(map(statistics.mean, zip(*runs))) for m, runs in results.items()}
-    print("| mode | CPU ms/s | VmHWM MiB | map KiB | req/s (Δ) | mean µs (Δ) | P99 µs (Δ) |")
+    print("| mode | observer CPU ms/s | VmHWM MiB | map KiB | req/s (Δ) | mean µs (Δ) | P99 µs (Δ) |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for mode, row in means.items():
         cells = [f"{v:.2f}" for v in row[:3]]
         for v, base in zip(row[3:], means["off"][3:]):
             cells.append(f"{v:.2f} ({(v/base-1)*100:+.2f}%)")
         print("|", " | ".join([mode, *cells]), "|")
+    no_stack, stack = means["targeted_no_stack"], means["triggered_stack"]
+    print("triggered_stack vs targeted_no_stack:",
+          f"observer CPU {stack[0]-no_stack[0]:+.2f} ms/s,",
+          f"RSS {stack[1]-no_stack[1]:+.2f} MiB, map {stack[2]-no_stack[2]:+.2f} KiB,",
+          *(f"{name} {(s/n-1)*100:+.2f}%" for name, s, n in zip(
+              ("throughput", "mean", "P99"), stack[3:], no_stack[3:])))
     print("PASS: BPF program/link/map IDs restored after every trial")
 
 

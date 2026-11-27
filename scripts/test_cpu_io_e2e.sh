@@ -5,6 +5,25 @@ case $(uname -m) in
  x86_64) bin=dist/osdiag-linux-amd64;;
  *) exit 1;;
 esac
+cd "$(dirname "$0")/.."
+fail(){ echo "CPU/I/O preflight: $*" >&2; exit 1; }
+[[ -x $bin ]] || fail "build $bin first"
+[[ $EUID == 0 ]] || fail "run as root inside the privileged test container"
+cap_eff=$(awk '/^CapEff:/ {print $2}' /proc/self/status)
+(( (16#$cap_eff & (1 << 21)) != 0 )) || fail "CAP_SYS_ADMIN required for loop mounts and probes"
+for cpu in 0 1 2; do
+ taskset -c "$cpu" true || fail "CPU $cpu must be online and available"
+done
+[[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs && -w /sys/fs/cgroup/io.max ]] ||
+ fail "a writable delegated cgroup v2 io.max is required"
+[[ -c /dev/loop-control ]] || fail "loop-control is unavailable"
+losetup --find >/dev/null || fail "no free loop device"
+bpf_ids(){
+ for kind in prog link map; do
+  bpftool -j "$kind" show | jq -c '[.[].id]|sort' || return 1
+ done
+}
+before=$(bpf_ids)
 tmp=$(mktemp -d)
 dev=
 back=
@@ -34,12 +53,6 @@ dev=$(losetup --find --nooverlap --show --direct-io=on "$tmp/back/disk")
 mount "$dev" "$tmp/fs"
 quota=$(cat "/sys/class/block/${back##*/}/dev")
 echo "$quota rbps=67108864" > /sys/fs/cgroup/io.max
-bpf_ids(){
- for kind in prog link map; do
-  bpftool -j "$kind" show | jq -c '[.[].id]|sort' || return 1
- done
-}
-before=$(bpf_ids)
 mkdir -p build/recordings
 out=$(mktemp -d build/recordings/run.XXXXXX)
 echo "Recording directory: $out"

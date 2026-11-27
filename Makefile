@@ -8,6 +8,7 @@ build-docker:
 build-arm64 build-amd64: build-docker
 	$(RUN) make dist/osdiag-linux-$(patsubst build-%,%,$@)
 test-smoke: build-arm64 build-amd64
+	$(RUN) make check-elf
 	$(RUN) bash scripts/smoke.sh
 build/vmlinux.h:
 	mkdir -p build
@@ -15,7 +16,7 @@ build/vmlinux.h:
 	mv $@.tmp $@
 internal/collect/sched_bpfel.go: bpf/sched.bpf.c bpf/w2.h bpf/reclaim_pair.h build/vmlinux.h internal/collect/generate.go
 	go generate ./internal/collect
-dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -name '*.go') go.mod go.sum
+dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -name '*.go') go.mod go.sum internal/web/index.html
 	mkdir -p dist
 	CGO_ENABLED=0 GOOS=linux GOARCH=$* go build -trimpath -o $@ ./cmd/osdiag
 
@@ -25,13 +26,31 @@ test-cpu: build-arm64 build-amd64
 
 .PHONY: test-e2e
 test-e2e: build-arm64 build-amd64
-	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_io_e2e.sh
+	docker run --rm --privileged --pid=host --cgroupns=private -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_cpu_io_e2e.sh
 
 .PHONY: test-w2
 test-w2: build-arm64 build-amd64
 	$(RUN) go test -c -o build/w2.test ./internal/collect
-	docker run --rm --privileged --pid=host --cgroupns=private --memory=256m --memory-swap=256m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_w2_probes.sh
+	docker run --rm --privileged --pid=host --cgroupns=private --memory=256m --memory-swap=256m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_w2_v2.sh
 
 .PHONY: test-overhead
 test-overhead: build-arm64 build-amd64
 	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/bench_overhead.sh
+
+.PHONY: check-elf
+check-elf: dist/osdiag-linux-arm64 dist/osdiag-linux-amd64
+	@set -eu; export LC_ALL=C; for arch in arm64 amd64; do \
+		bin=dist/osdiag-linux-$$arch; \
+		case $$arch in arm64) expected=AArch64;; amd64) expected='Advanced Micro Devices X86-64';; esac; \
+		machine=$$(readelf -hW "$$bin" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p'); \
+		[ "$$machine" = "$$expected" ] || { echo "$$bin: expected $$expected, got $$machine" >&2; exit 1; }; \
+		segments=$$(readelf -lW "$$bin"); dynamic=$$(readelf -dW "$$bin"); \
+		if echo "$$segments" | grep -Eq '^[[:space:]]*INTERP[[:space:]]' || echo "$$dynamic" | grep -Fq '(NEEDED)'; then \
+			echo "$$bin requires a dynamic loader or shared library" >&2; exit 1; \
+		fi; \
+		echo "$$bin: $$machine, static ELF"; \
+	done
+
+.PHONY: test-external
+test-external: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_external_observe.sh

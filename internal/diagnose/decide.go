@@ -15,7 +15,7 @@ func ValidateHeader(f Facts) string {
 	switch {
 	case f.SchemaVersion != SchemaVersion:
 		return "unsupported_schema_version"
-	case f.Ruleset != Ruleset:
+	case f.Ruleset != Ruleset && f.Ruleset != WindowRuleset:
 		return "unsupported_ruleset"
 	case f.Origin != "kernel_run" && f.Origin != "test_fixture":
 		return "unsupported_origin"
@@ -36,7 +36,18 @@ func scopeFor(metric string) string {
 }
 
 func qualityReason(f Facts) string {
-	required := map[string]bool{"request": true, "sched": true, "block": true}
+	required := map[string]bool{"sched": true}
+	if f.Ruleset == Ruleset {
+		required["request"] = true
+	}
+	if f.Ruleset == Ruleset || f.Victim.TID != nil {
+		required["block"] = true
+	}
+	if f.Ruleset == WindowRuleset && f.Victim.TID != nil {
+		for _, scope := range []string{"syscall", "futex", "reclaim"} {
+			required[scope] = true
+		}
+	}
 	for _, e := range f.Evidence {
 		if scope := scopeFor(e.Metric); scope != "" && owned(f.Victim, e.Object) {
 			required[scope] = true
@@ -57,6 +68,9 @@ func qualityReason(f Facts) string {
 			return "invalid_data_quality"
 		}
 		seen[q.Scope] = true
+		if q.Scope == "block" && q.ReadErr != nil && *q.ReadErr > 0 {
+			return "block_read_err"
+		}
 		if q.Status != "ok" && q.Status != "partial" {
 			return "quality_unavailable"
 		}
@@ -187,8 +201,17 @@ func Decide(f Facts) Report {
 	if code := ValidateHeader(f); code != "" {
 		return r.reject(code)
 	}
-	if !f.Window.valid() || f.Window.duration() != 10_000_000 {
+	if !f.Window.valid() || (f.Ruleset == Ruleset && f.Window.duration() != 10_000_000) {
 		return r.reject("invalid_window")
+	}
+	if f.Ruleset == WindowRuleset && f.TargetExited {
+		return r.reject("target_exited")
+	}
+	if f.Ruleset == WindowRuleset && f.Victim.TID == nil && f.Victim.TGID != nil && *f.Victim.TGID > 0 {
+		if code := qualityReason(f); code != "" {
+			return r.reject(code)
+		}
+		return r.reject("process_overview")
 	}
 	if f.Victim.TID == nil || *f.Victim.TID == 0 {
 		return r.reject("unknown_victim")
@@ -208,7 +231,7 @@ func Decide(f Facts) Report {
 		switch e.Metric {
 		case Baseline:
 			if owned(f.Victim, e.Object) {
-				if base != nil || e.Value <= 0 || e.Unit != "us" || e.Samples == 0 {
+				if base != nil || e.Value <= 0 || e.Unit != "us" || e.Samples < 100 || !e.Window.valid() || e.Window.intersect(f.Window).valid() {
 					return r.reject("invalid_baseline")
 				}
 				base = e
@@ -235,6 +258,9 @@ func Decide(f Facts) Report {
 				timing = append(timing, *e)
 			}
 		}
+	}
+	if f.Ruleset == WindowRuleset {
+		return decideWindow(r, timing)
 	}
 	n := len(requests)
 	if n < 100 {
@@ -272,25 +298,9 @@ func Decide(f Facts) Report {
 		unlinked = unlinked || gap
 		excess := req.Value - base.Value
 		minimum := excess/2 + excess%2
-		var cpuSpans []Span
-		for _, chain := range c {
-			chain.spans = union(chain.spans)
-		}
-		if sched := c[cpu]; sched != nil {
-			if spanDuration(sched.spans) >= minimum {
-				cpuSpans = sched.spans
-			}
-		}
+		c.independentDurations(0)
 		for rule, chain := range c {
 			us := spanDuration(chain.spans)
-			if rule.cause == "slow_syscall" && len(cpuSpans) > 0 {
-				// A syscall remains open while its thread is runnable.
-				// Count a second cause only when independent time qualifies.
-				us = 0
-				for _, s := range chain.spans {
-					us += spanDuration(without(s, cpuSpans))
-				}
-			}
 			if us < minimum {
 				continue
 			}

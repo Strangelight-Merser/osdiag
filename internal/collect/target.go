@@ -41,6 +41,8 @@ type Wait struct {
 }
 
 type Probe struct {
+	prevQuality    qualityCounters
+	kernelSymbols  []namedAddress
 	obj            schedObjects
 	links          []link.Link
 	reader         *ringbuf.Reader
@@ -104,6 +106,8 @@ func start(pid, tid uint32, record bool) (*Probe, error) {
 			hook{"block_bio_queue", p.obj.OsdiagQueue},
 			hook{"mm_vmscan_direct_reclaim_end", p.obj.OsdiagReclaimEnd},
 			hook{"mm_vmscan_direct_reclaim_begin", p.obj.OsdiagReclaimBegin},
+			hook{"mm_vmscan_memcg_reclaim_end", p.obj.OsdiagMemcgEnd},
+			hook{"mm_vmscan_memcg_reclaim_begin", p.obj.OsdiagMemcgBegin},
 			hook{"sys_exit", p.obj.OsdiagExit},
 			hook{"sys_enter", p.obj.OsdiagEnter})
 	}
@@ -123,6 +127,12 @@ func start(pid, tid uint32, record bool) (*Probe, error) {
 			return nil, fmt.Errorf("attach %s: %w", h.name, err)
 		}
 		p.links = append(p.links, l)
+	}
+	if record {
+		if err := p.BeginWindow(); err != nil {
+			p.Close()
+			return nil, err
+		}
 	}
 	return p, nil
 }

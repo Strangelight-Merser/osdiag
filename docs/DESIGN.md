@@ -8,13 +8,13 @@
 
 复杂业务负载下的操作系统性能抖动（CPU 抢占、块 I/O 阻塞、内存直接回收、高耗时系统调用、futex 锁竞争）往往具有短时突发、症状趋同（均表现为服务 P99 升高）和定位链路长等特点。传统周期性 `top`/`iostat` 采样既难以在微秒级对齐单个慢请求与内核事件，又容易把受害进程与制造竞争的进程混为一谈。
 
-`osdiag` 面向 **openEuler 24.03 LTS**（兼容 Linux 6.6+ / 6.12+，支持 `linux/arm64` 与 `linux/amd64` 静态单文件部署），围绕一个核心问题构建：**当同一个服务变慢时，如何用低开销、可回溯的内核证据链准确回答“它在等什么、被谁拖慢、凭哪几条记录判断”，并在证据不足时诚实拒判？**
+`osdiag` 面向 **openEuler 24.03 LTS** 的 Linux 6.6+ 环境（提供 `linux/arm64` 与 `linux/amd64` 静态单文件部署），围绕一个核心问题构建：**当同一个服务变慢时，如何用低开销、可回溯的内核证据链准确回答“它在等什么、被谁拖慢、凭哪几条记录判断”，并在证据不足时诚实拒判？**
 
 | 异常类别 | 对应规则 ID | 最小成立观测 | 拒判 / 边界条件 |
 |---|---|---|---|
 | CPU 同核竞争 | `cpu.same_core.v1` | 目标 runnable 等待（唤醒或 `TASK_RUNNING` 抢占切出）与同核非 idle 竞争者运行区间交集 | 异核满载无同核交集不触发；迁核无法重建分段时不点名竞争者 |
 | 同步块 I/O 延迟 | `io.sync_read.v1` | 目标活动 `pread64` 内实际睡眠（剔除 runnable）与完整配对的 `block_rq_issue→complete` 交集 | 命中页缓存、异步回写、完成落在 kworker 且缺 issue、requeue 或部分完成时拒判或报 `unlinked_io` |
-| 内存直接回收 | `memory.direct_reclaim.v1` | 目标 TID 在慢请求内进入并退出 `mm_vmscan_direct_reclaim_begin/end` | 仅缺页次数上升不足以归因，缺页仅作背景证据 |
+| 内存直接回收 | `memory.direct_reclaim.v1` | 目标 TID 在慢请求内完成全局 direct reclaim 或 memcg reclaim，分别记录对应的 vmscan begin/end 事件 | 仅缺页次数上升不足以归因，缺页仅作背景证据 |
 | 慢系统调用热点 | `syscall.slow.v1` | 目标 TID 在双架构编号表解析后的 `sys_enter/exit` 独立耗时 | 已有更具体块 I/O、回收或 futex 归因时作为上层证据，不重复归因；与同核 runnable 重叠部分先剔除 |
 | 锁 / futex 竞争 | `futex.wait.v1` | 目标 TID 实际进入睡眠的 `futex` wait 区间（排除立即返回 `EAGAIN`） | 无持锁者证据时止于“等待 futex”，不凭空点名持锁者 |
 
@@ -28,7 +28,7 @@
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ 1. 内核探针层 (bpf/)                                                    │
 │    CO-RE raw_tp: sched_switch / sched_wakeup(_new) / sys_enter & exit / │
-│    block_rq_issue & complete / mm_vmscan_direct_reclaim_begin & end     │
+│    block_rq_issue & complete / global & memcg reclaim begin/end        │
 │    常态热路径仅在有界 map (PERCPU_ARRAY / LRU_HASH) 聚合与时间戳配对    │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ 秒级拉取 / 异常触发 5s 短时采栈 (30s 冷却)
@@ -57,7 +57,7 @@
 详细字段定义见 [docs/CONTRACT.md](CONTRACT.md)。关键内核语义决策如下：
 
 1. **统一单调时钟基准**：用户态请求边界（`CLOCK_MONOTONIC`）与 BPF 内核事件（`bpf_ktime_get_ns()`）统一换算为相对录制起点的微秒区间 `[start_us, end_us)`，消除跨进程时钟漂移。
-2. **Runnable 等待的双起点设计**：纯 CPU 抢占场景中，目标线程本就处于 `TASK_RUNNING` 状态，被时间片或高优先级线程切出时内核**不会**触发 `sched_wakeup`。`bpf/sched.bpf.c` 同时捕获 `sched_wakeup(_new)` 与 `sched_switch` 中 `prev_state == TASK_RUNNING` 的切出时刻，彻底堵住单起点漏报。
+2. **Runnable 等待的双起点设计**：纯 CPU 抢占场景中，目标线程本就处于 `TASK_RUNNING` 状态，被时间片或高优先级线程切出时内核**不会**触发 `sched_wakeup`。`bpf/sched.bpf.c` 同时捕获 `sched_wakeup(_new)` 与 runnable 切出。判别切出时先核对任务实际状态，以覆盖信号已将其恢复为 runnable、tracepoint 参数仍保留旧睡眠状态的情况。
 3. **块请求所有权与完成上下文隔离**：`block_rq_complete` 常在软中断或 `kworker` 上下文执行，绝不以完成时的 `current` 作为发起者。探针只在目标 TID 处于活动 `pread64` 内同步下发时登记 `request` 身份，并在完成时按完整字节配对；部分完成、requeue 或归属不清时发射 `unlinked_io`。
 4. **严格的数据质量语义（`data_quality`）**：按 `scope`（`request`、`sched`、`block`、`reclaim`、`syscall`、`futex`、`stack`）独立报告；`0` 表示已监测且为零，`null` 表示该路径不适用或不可测。任一必需域出现 `map_full > 0`、`missing_pair > 0` 或 `lost_events > 0` 时，判定引擎直接降级为 `insufficient_evidence`。
 
@@ -67,8 +67,13 @@
 
 ### 确定性判定口径（`Ruleset = "v1"`）
 - 10 秒判定窗内至少 **100** 个非重叠完成请求；P99 使用整数最近秩 `ceil(0.99 × n)`；
+- 独立基线至少包含 100 个完成样本，采样区间与判定窗分离。
 - 慢请求界线：`max(2 × baseline_p99, baseline_p99 + 1000 µs)`，且至少 **5** 个慢请求越线；
 - 逐慢请求计算超额耗时 `excess = req_us - baseline_p99`：某条证据链的区间并集须覆盖该请求至少 **50%** 超额耗时，且在至少 **80%** 的慢请求上成立，避免单次极端毛刺掩盖全窗。
+
+### 外部线程窗口（`window.v1`）
+
+`observe --pid P --diagnose` 汇总进程调度切换。`--pid P --tid T` 采集指定线程的定向事件，每秒按本窗墙钟时长计算各条已配对证据链的覆盖率。事件区间先与窗口求交，再合并重叠部分；已证实的同核 runnable 区间从 syscall 耗时中扣除。达到 10 ms 且覆盖至少 20% 的链才参与归因。输出保留每条链的耗时和占比，业务请求边界及 P99 基线仅在请求级规则中使用。尚无完整配对的长等待不会提前获得归因。
 
 ### 六条必测反例（均已写入 `internal/diagnose/diagnose_test.go` 并自动化通过）
 1. **异核满载**：相邻核跑满 9.97 秒、目标核无 runnable 交集 → 不触发 `cpu.same_core.v1`。
@@ -82,7 +87,7 @@
 
 ## 第 5 章 真实内核实验方法、结果与局限
 
-以下全部数据均在 **openEuler 24.03 LTS 容器 + ARM64 Linux 6.12.76-linuxkit 真内核** 下实测获得，可通过 `Makefile` 一键复现。
+以下录制和开销数据来自 **openEuler 24.03 LTS 用户态与 Docker Desktop 的 ARM64 LinuxKit 6.12.76 内核**。第 5.1 节引用随仓库发布的 CPU 和 I/O 录制，重跑时 TID、设备号和延迟会变化。
 
 ### 5.1 同一服务 CPU 竞争 vs 同步块 I/O 归因实测（`make test-e2e`）
 同一固定在 CPU 2 的串行 HTTP worker（TID `61604`），无干扰基线 999 请求、P99 **2,016 µs**（慢阈值 4,032 µs）：
@@ -97,21 +102,22 @@
 ### 5.2 futex、syscall、direct_reclaim 与短时采栈实测（`make test-w2`）
 | 场景 | 真内核结果 | 采栈结果（5s 窗 / 30s 冷却） | 录制文件 |
 |---|---|---|---|
-| futex 锁竞争 | 133 请求，采到 55 段实际睡眠（中位数 9.771 ms），实时与回放均命中 `futex.wait.v1` | 33 个双栈样本（66 成功 / 0 失败） | [futex.json](../testdata/recordings/futex.json) |
-| 慢 syscall 热点 | 133 请求，采到 55 次慢 `clock_nanosleep`（中位数 10.469 ms），均命中 `syscall.slow.v1` | 33 个双栈样本（66 成功 / 0 失败） | [syscall.json](../testdata/recordings/syscall.json) |
-| direct reclaim | `begin/end` 探针成功挂载，配对单测通过；受限于当前 LinuxKit 容器内存机制，有界压力下 `memory.events.high=1109` 但目标 TID 真实直接回收区间为 0 | 33 个双栈样本 | *待完整物理/VM openEuler 补录，绝不造假* |
+| futex 锁等待 | 133 请求，55 段 `futex_wait_sleep`，中位数 9.211 ms，命中 `futex.wait.v1` | 33 个双栈样本（66 成功 / 0 失败），31 个不同地址解析到符号 | [futex.json](../testdata/recordings/futex.json) |
+| 慢 syscall | 133 请求，55 段 `syscall:clock_nanosleep`，中位数 10.173 ms，命中 `syscall.slow.v1` | 33 个双栈样本（66 成功 / 0 失败），28 个不同地址解析到符号 | [syscall.json](../testdata/recordings/syscall.json) |
+| 目标线程 memcg reclaim | 132 请求，54 段 `direct_reclaim`，中位数 2.9295 ms，命中 `memory.direct_reclaim.v1` | 36 次双栈采样（52 成功 / 20 失败），45 个不同地址解析到符号 | [reclaim.json](../testdata/recordings/reclaim.json) |
 
-### 5.3 同机三档性能开销实测（`make test-overhead`）
-三档轮换各跑 3 轮（单轮预热 1s + 测量 11s，串行 worker 每请求校验 256 KiB SHA-256 并每 32 请求休眠 12 ms），完整 9 轮原始读数见 [docs/overhead-benchmark.md](overhead-benchmark.md)：
+回收实验由目标线程同步下调私有 cgroup 的 `memory.high`，使用干净文件缓存作为可回收页。目标写入限值期间配对到 `mm_vmscan_memcg_reclaim_begin/end`，据此识别回收耗时。此次 `memory.events.high` 和 `oom_kill` 均为 0；写入限值触发的同步回收与超限分配触发的节流计数是两个观测量。
 
-| 档位 | 工具 CPU（ms/s） | RSS 峰值（MiB） | BPF map（KiB） | 吞吐（req/s） | 平均延迟（µs） | P99 延迟（µs） |
-|---|---:|---:|---:|---:|---:|---:|
-| `off`（关闭工具） | 0.00 | 0.00 | 0.00 | 1517.76（基线） | 657.65（基线） | 15901.21（基线） |
-| `steady`（常态聚合） | **0.30** | 66.48 | 7148.41 | 1511.55（−0.41%） | 660.28（+0.40%） | 15909.92（**+0.05%**） |
-| `triggered_stack`（5s 采栈） | **0.91** | 77.18 | 7148.41 | 1523.90（+0.40%） | 655.05（−0.40%） | 15921.53（**+0.13%**） |
+### 5.3 同机四档性能开销实测（`make test-overhead`）
 
-### 5.4 当前已知局限与后续补齐计划
-- **架构验证边界**：`linux/amd64` 已通过交叉编译与静态 ELF 校验，原生 x86_64 openEuler 24.03 内核加载与 `direct_reclaim` 真机触发计划在提交前于团队 x86_64 openEuler 虚拟机完成复核并补入报告。
+同一 worker 依次轮换关闭观测、系统调度聚合、定向探针关闭采栈、定向探针触发采栈。每档 4 次，单次预热 1 秒，测量 11 秒。定向两档使用同一 TID 和相同探针。启用采栈后，观察进程 CPU 从 1.36 增至 11.12 ms/s，峰值 RSS 从 77.54 增至 90.02 MiB，两档 map 记账量均为 7148.50 KiB，业务 P99 增加 0.21%。这些差值包含取栈、传输、读取、符号化及输出。四档均值、相对关闭观测的变化与 16 次原始读数见[开销基准](overhead-benchmark.md)。
+
+### 5.4 外部进程逐窗诊断（`make test-external`）
+
+在同一 ARM64 内核上启动普通 Python 进程，循环执行 80 ms 睡眠。进程没有业务请求埋点。三个连续约 1 秒的窗口均定位到 `clock_nanosleep`，确认耗时分别为 931,070、958,406、963,999 µs，占各窗的 92.53%、95.83%、96.39%。实时 JSONL、保存文件和离线重算逐字节一致。仅传 PID 时得到调度概览，结束目标进程后采集器输出 `target_exited` 并退出。
+
+### 5.5 当前已知局限与后续补齐计划
+- **架构验证边界**：`linux/amd64` 已通过交叉编译与静态 ELF 校验，原生 x86_64 openEuler 6.6 的 CO-RE 加载、挂载和运行仍待该环境实测。
 - **LLM 解释层边界**：按架构规划，可选 LLM 仅作为只读锁定 `Report` JSON 的自然语言翻译器，目前固定 Markdown 模板已完整支撑诊断与教学，不引入外部 API 依赖。
 
 ---
@@ -127,9 +133,9 @@
 
 ## 第 7 章 构建、发布与复现规范
 
-- **构建产物**：`dist/osdiag-linux-arm64`（9,436,148 B，静态 ELF）、`dist/osdiag-linux-amd64`（9,808,673 B，静态 ELF）。
-- **退出清理保证**：所有验收脚本均在退出前后调用 `bpftool -j prog/link/map show` 比对完整 ID 集合，确认正常退出与 `SIGTERM` 中断后均无 `osdiag_` 内核对象或临时 loop 设备残留。
-- **一键复现入口**：`make test-smoke`、`make test-cpu`、`make test-e2e`、`make test-w2`、`make test-overhead`。
+- **构建产物**：`dist/osdiag-linux-arm64`（AArch64 静态 ELF）、`dist/osdiag-linux-amd64`（X86-64 静态 ELF）。
+- **退出清理保证**：`test-e2e`、`test-w2` 和开销基准比对运行前后全机 BPF program、link、map 的 ID 集合。`test-smoke` 单独检查基础观察进程收到 SIGTERM 后调度程序及关联 link 卸载。`test-cpu` 核对定向调度程序与 link。E2E 脚本另行卸载实验文件系统、恢复 I/O 限速并释放两层 loop 设备。
+- **一键复现入口**：`make test-smoke`、`make test-cpu`、`make test-e2e`、`make test-w2`、`make test-external`、`make test-overhead`。
 
 ---
 

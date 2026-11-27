@@ -4,7 +4,7 @@
 
 八个本地 HTTP 客户端连续向同一串行 worker 发请求。每个请求的计时从 worker 开工到整数计算完成，排队时间在区间外。三阶段使用同一 worker、绑核和计算轮数，各采集 10 秒。干扰线程另行绑核，线程 CPU 时间可核对异核负载是否跑满。每阶段输出一行 JSON，脚本保存在 `build/cpu-contention.jsonl`。三阶段统一使用相对实验起点的单调时钟微秒。P99 使用最近秩，慢请求阈值使用契约规定的基线 P99。每个慢请求带有其区间内的等待与按 TID 分组的竞争运行时间。
 
-`observe --pid TGID` 跟踪指定进程的全部线程，`observe --tid TID` 跟踪单线程，同时指定时取交集。参数和输出均采用内核全局 ID。全局 switches 与 top_tid 继续统计整机。目标切入时输出完成的等待区间，source 区分 wakeup、切出时仍 runnable 和内核显式 preempt；wakeup_after_start 记录等待途中是否又观察到唤醒。每段 competitors 已裁剪到等待区间并排除 idle。请求级统计再裁剪到 worker 的请求区间。
+`observe --pid TGID` 跟踪指定进程的全部线程，`observe --tid TID` 跟踪单线程，同时指定时取交集。参数和输出均采用内核全局 ID。定向模式的 switches 与 top_tid 只统计选中线程的切入；不指定目标时两项统计整机。目标切入时输出完成的等待区间，source 区分 wakeup、切出时仍 runnable 和内核显式 preempt；wakeup_after_start 记录等待途中是否又观察到唤醒。每段 competitors 已裁剪到等待区间并排除 idle。请求级统计再裁剪到 worker 的请求区间。
 
 每个逻辑 CPU 保留最近 16 个运行片段。超过历史深度时，只返回可证实的后缀并增加 history_short。等待途中发生迁核时保留等待总时长，清空该次竞争者并增加 migrated。4 MiB ringbuf 写满计 lost_events，未启用目标采集时该值为 null。LRU 驱逐会使 top_tid 丢失已驱逐记录，重新出现的 TID 按新一代计数；map_full 仅计内核明确返回容量不足的插入。配对表驱逐后在切入时计 missing_pair，尚在等待的线程不计缺失。
 
