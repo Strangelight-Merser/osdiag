@@ -1,0 +1,7 @@
+{
+  "cpu.json": "cpu_contention",
+  "io.json": "block_io",
+  "futex.json": "futex_wait",
+  "syscall.json": "slow_syscall",
+  "reclaim.json": "direct_reclaim"
+}
