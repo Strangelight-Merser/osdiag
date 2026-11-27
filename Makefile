@@ -31,3 +31,7 @@ test-e2e: build-arm64 build-amd64
 test-w2: build-arm64 build-amd64
 	$(RUN) go test -c -o build/w2.test ./internal/collect
 	docker run --rm --privileged --pid=host --cgroupns=private --memory=256m --memory-swap=256m -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_w2_probes.sh
+
+.PHONY: test-overhead
+test-overhead: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/bench_overhead.sh

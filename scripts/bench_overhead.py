@@ -1,0 +1,186 @@
+"""Linux-only driver for bench_overhead.sh. Dependencies are in Dockerfile.dev."""
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def worker(pipe):
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+    block = bytes(256 * 1024)
+    expected = hashlib.sha256(block).digest()
+    for duration in (1, 11):
+        if duration == 11:
+            pipe.send("ready")
+            pipe.recv()
+        latencies = []
+        start = time.monotonic_ns()
+        while time.monotonic_ns() - start < duration * 10**9:
+            begin = time.monotonic_ns()
+            digest = hashlib.sha256(block).digest()
+            if len(latencies) % 32 == 31:
+                time.sleep(.012)
+            if digest != expected:
+                raise RuntimeError("checksum mismatch")
+            latencies.append((time.monotonic_ns() - begin) / 1000)
+        elapsed = (time.monotonic_ns() - start) / 1e9
+    pipe.send("done")
+    latencies.sort()
+    n = len(latencies)
+    pipe.send((elapsed, n, statistics.mean(latencies), latencies[math.ceil(.99*n)-1]))
+
+
+def objects(kind):
+    return json.loads(subprocess.check_output(["bpftool", "-j", kind, "show"]))
+
+
+def inventory():
+    result = {}
+    for kind in ("prog", "link", "map"):
+        rows = objects(kind)
+        if any(r.get("name", "").startswith("osdiag_") for r in rows):
+            raise RuntimeError(f"osdiag {kind} present outside measurement")
+        result[kind] = {r["id"] for r in rows}
+    return result
+
+
+def check_cleanup(before):
+    for _ in range(30):
+        try:
+            if inventory() == before:
+                return
+        except RuntimeError:
+            pass
+        time.sleep(.1)
+    raise RuntimeError("BPF program/link/map inventory did not return to baseline")
+
+
+def map_kib(pid):
+    ids = set()
+    for fd in Path(f"/proc/{pid}/fdinfo").iterdir():
+        try:
+            lines = fd.read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        ids.update(int(line.split()[1]) for line in lines if line.startswith("map_id:"))
+    owned = [r for r in objects("map") if r["id"] in ids]
+    if not ids or len(owned) != len(ids):
+        raise RuntimeError("incomplete observer map inventory")
+    return sum(r["bytes_memlock"] for r in owned) / 1024
+
+
+def ticks(pid):
+    # Fields after the last ')' begin at field 3 (state).
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def receive(pipe, expected, timeout):
+    if not pipe.poll(timeout):
+        raise RuntimeError(f"timed out waiting for {expected}")
+    value = pipe.recv()
+    if expected and value != expected:
+        raise RuntimeError(f"unexpected worker response {value}")
+    return value
+
+
+def trial(binary, mode, directory, baseline):
+    parent, child = multiprocessing.Pipe()
+    load = multiprocessing.Process(target=worker, args=(child,))
+    observer = None
+    log = Path(directory) / "windows"
+    load.start()
+    child.close()
+    try:
+        receive(parent, "ready", 5)
+        cpu = rss = maps = 0
+        if mode != "off":
+            args = [binary, "observe"]
+            if mode == "triggered_stack":
+                args += ["--tid", str(load.pid)]
+            with log.open("w") as output:
+                observer = subprocess.Popen(args, stdout=output)
+            for _ in range(100):
+                if observer.poll() is not None:
+                    raise RuntimeError("observer exited during attachment")
+                if log.stat().st_size:
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError("no live observer window")
+            maps = map_kib(observer.pid)
+            initial = ticks(observer.pid)
+        start = time.monotonic()
+        parent.send("run")
+        receive(parent, "done", 20)
+        seconds = time.monotonic() - start
+        if observer:
+            cpu = (ticks(observer.pid)-initial) * 1000 / os.sysconf("SC_CLK_TCK") / seconds
+            status = Path(f"/proc/{observer.pid}/status").read_text().splitlines()
+            rss = int(next(line.split()[1] for line in status if line.startswith("VmHWM:"))) / 1024
+        elapsed, n, avg, p99 = receive(parent, None, 5)
+        count = span = 0
+        if observer:
+            # One further tick drains the last measured interval.
+            time.sleep(1.1)
+            observer.terminate()
+            if observer.wait(timeout=5):
+                raise RuntimeError("observer shutdown failed")
+            windows = [json.loads(line) for line in log.read_text().splitlines()]
+            samples = [s for w in windows for s in w.get("stack_samples", [])
+                       if s["kernel_id"] >= 0 or s["user_id"] >= 0]
+            count = len(samples)
+            if count:
+                stamps = [s["time_us"] for s in samples]
+                span = (max(stamps) - min(stamps)) / 1e6
+            if mode == "triggered_stack" and not 4.5 <= span <= 5:
+                raise RuntimeError(f"5 s stack window not confirmed: {count} samples over {span}s")
+            if mode == "steady" and (count or any(w.get("stack_samples") for w in windows)):
+                raise RuntimeError("unexpected steady stack samples")
+        return [cpu, rss, maps, n/elapsed, avg, p99], (elapsed, n, count, span)
+    finally:
+        if observer and observer.poll() is None:
+            observer.kill()
+            observer.wait()
+        if load.is_alive():
+            load.terminate()
+        load.join()
+        parent.close()
+        check_cleanup(baseline)
+
+
+def main():
+    baseline = inventory()
+    modes = ["off", "steady", "triggered_stack"]
+    results = {m: [] for m in modes}
+    print("kernel:", os.uname().release, os.uname().machine,
+          "worker CPU:", min(os.sched_getaffinity(0)), "CLK_TCK:", os.sysconf("SC_CLK_TCK"))
+    print("round mode seconds requests stacks span_s cpu_ms/s rss_MiB map_KiB req/s mean_us p99_us")
+    with tempfile.TemporaryDirectory() as directory:
+        for i in range(3):
+            for mode in modes[i:] + modes[:i]:
+                values, detail = trial(sys.argv[1], mode, directory, baseline)
+                results[mode].append(values)
+                print(i+1, mode, "%.4f %d %d %.4f" % detail, *(f"{v:.4f}" for v in values))
+    means = {m: list(map(statistics.mean, zip(*runs))) for m, runs in results.items()}
+    print("| mode | CPU ms/s | VmHWM MiB | map KiB | req/s (Δ) | mean µs (Δ) | P99 µs (Δ) |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    for mode, row in means.items():
+        cells = [f"{v:.2f}" for v in row[:3]]
+        for v, base in zip(row[3:], means["off"][3:]):
+            cells.append(f"{v:.2f} ({(v/base-1)*100:+.2f}%)")
+        print("|", " | ".join([mode, *cells]), "|")
+    print("PASS: BPF program/link/map IDs restored after every trial")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    main()

@@ -33,12 +33,20 @@ case "$cmd" in
   blind)
     ADDR="${ADDR:-127.0.0.1:8080}"
     echo "[labs/run] Starting blind-test console on http://$ADDR (shuffled, verdict hidden until reveal)"
-    exec "$BIN" serve --addr "$ADDR" --blind --shuffle "$ROOT/testdata/recordings/cpu.json" "$ROOT/testdata/recordings/io.json" "$@"
+    exec "$BIN" serve --addr "$ADDR" --blind --shuffle \
+      "$ROOT/testdata/recordings/cpu.json" \
+      "$ROOT/testdata/recordings/io.json" \
+      "$ROOT/testdata/recordings/futex.json" \
+      "$ROOT/testdata/recordings/syscall.json" "$@"
     ;;
   replay)
     ADDR="${ADDR:-127.0.0.1:8080}"
     echo "[labs/run] Starting replay console on http://$ADDR"
-    exec "$BIN" serve --addr "$ADDR" "$ROOT/testdata/recordings/cpu.json" "$ROOT/testdata/recordings/io.json" "$@"
+    exec "$BIN" serve --addr "$ADDR" \
+      "$ROOT/testdata/recordings/cpu.json" \
+      "$ROOT/testdata/recordings/io.json" \
+      "$ROOT/testdata/recordings/futex.json" \
+      "$ROOT/testdata/recordings/syscall.json" "$@"
     ;;
   *)
     usage
