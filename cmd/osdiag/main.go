@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"osdiag/internal/diagnose"
 	"osdiag/internal/doctor"
 	"osdiag/internal/labsvc"
+	"osdiag/internal/web"
 )
 
 func main() {
@@ -25,9 +27,11 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file>")
+		return fmt.Errorf("usage: osdiag doctor | lab-run | cpu-bench | observe [--windows N] [--top N] | replay [--format json|md] <file> | serve [--addr 127.0.0.1:8080] [--blind] <file...>")
 	}
 	switch os.Args[1] {
+	case "serve":
+		return serve(os.Args[2:])
 	case "doctor":
 		if len(os.Args) != 2 {
 			return fmt.Errorf("usage: osdiag doctor")
@@ -118,4 +122,40 @@ func replay(args []string, out io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(report)
+}
+
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
+	blind := fs.Bool("blind", false, "hide verdict and truth until reveal")
+	shuffle := fs.Bool("shuffle", false, "shuffle case order in blind mode")
+	truth := fs.String("truth", "", "optional ground truth cause override")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: osdiag serve [--addr 127.0.0.1:8080] [--blind] [--shuffle] <recording.json...>")
+	}
+	cases, err := web.LoadFiles(fs.Args(), *blind, *truth, *shuffle)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           web.NewServer(cases, *blind).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		shutCtx, done := context.WithTimeout(context.Background(), 3*time.Second)
+		defer done()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	fmt.Fprintf(os.Stderr, "osdiag serve listening on http://%s (cases=%d, blind=%v)\n", *addr, len(cases), *blind)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }
