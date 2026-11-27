@@ -63,18 +63,21 @@ type slowReqView struct {
 }
 
 type stackFrameView struct {
-	Addr   string `json:"addr"`
-	Symbol string `json:"symbol,omitempty"`
-	Module string `json:"module,omitempty"`
-	Offset uint64 `json:"offset,omitempty"`
-	Status string `json:"status,omitempty"`
+	Addr          string  `json:"addr"`
+	Symbol        string  `json:"symbol,omitempty"`
+	NearestSymbol string  `json:"nearest_symbol,omitempty"`
+	Module        string  `json:"module,omitempty"`
+	Offset        uint64  `json:"offset,omitempty"`
+	BuildID       string  `json:"build_id,omitempty"`
+	FileOffset    *uint64 `json:"file_offset,omitempty"`
+	Status        string  `json:"status,omitempty"`
 }
 
 type stackPathView struct {
 	KernelID     int32            `json:"kernel_id"`
 	UserID       int32            `json:"user_id"`
 	Count        int              `json:"count"`
-	InCauseCount int              `json:"in_cause_count"`
+	Reasons      map[string]int   `json:"reasons,omitempty"`
 	TotalSamples int              `json:"total_samples"`
 	KernelFrames []stackFrameView `json:"kernel_frames"`
 	UserFrames   []stackFrameView `json:"user_frames"`
@@ -83,7 +86,8 @@ type stackPathView struct {
 type stackSummaryView struct {
 	TotalSamples   int             `json:"total_samples"`
 	InRequestCount int             `json:"in_request_count"`
-	InCauseCount   int             `json:"in_cause_count"`
+	InAnyWaitCount int             `json:"in_any_wait_count"`
+	ByReason       map[string]int  `json:"by_reason,omitempty"`
 	FirstUS        int64           `json:"first_us,omitempty"`
 	LastUS         int64           `json:"last_us,omitempty"`
 	Success        *uint64         `json:"success,omitempty"`
@@ -91,17 +95,25 @@ type stackSummaryView struct {
 	TopPaths       []stackPathView `json:"top_paths"`
 }
 
+type causeStackCoverage struct {
+	ValidCauseSamples int    `json:"valid_cause_samples"`
+	TotalSamples      int    `json:"total_samples"`
+	MatchedReason     string `json:"matched_reason,omitempty"`
+}
+
 type verdictView struct {
-	Status          string                    `json:"status"`
-	SuspectedCause  *string                   `json:"suspected_cause"`
-	RuleID          *string                   `json:"rule_id"`
-	EvidenceIDs     []string                  `json:"evidence_ids"`
-	Reasons         []string                  `json:"reasons"`
-	RequiredRoles   []string                  `json:"required_roles"`
-	WindowDurations []diagnose.WindowDuration `json:"window_durations,omitempty"`
-	Markdown        string                    `json:"markdown"`
-	Explanation     explain.Explanation       `json:"explanation"`
-	TruthCause      string                    `json:"truth_cause,omitempty"`
+	Status             string                    `json:"status"`
+	SuspectedCause     *string                   `json:"suspected_cause"`
+	RuleID             *string                   `json:"rule_id"`
+	EvidenceIDs        []string                  `json:"evidence_ids"`
+	Reasons            []string                  `json:"reasons"`
+	RequiredRoles      []string                  `json:"required_roles"`
+	DegradedScopes     []string                  `json:"degraded_scopes,omitempty"`
+	CauseStackCoverage causeStackCoverage        `json:"cause_stack_coverage"`
+	WindowDurations    []diagnose.WindowDuration `json:"window_durations,omitempty"`
+	Markdown           string                    `json:"markdown"`
+	Explanation        explain.Explanation       `json:"explanation"`
+	TruthCause         string                    `json:"truth_cause,omitempty"`
 }
 
 type casePayload struct {
@@ -294,7 +306,12 @@ func requiredRolesFor(r diagnose.Report) []string {
 		return []string{}
 	}
 	if r.Status != "attributed" || r.SuspectedCause == nil {
-		return []string{"quality_or_reason"}
+		for _, reason := range r.Reasons {
+			if reason == "multiple_supported_causes" {
+				return []string{"multiple_causes"}
+			}
+		}
+		return []string{"degraded_quality"}
 	}
 	switch *r.SuspectedCause {
 	case "cpu_contention":
@@ -314,19 +331,104 @@ func requiredRolesFor(r diagnose.Report) []string {
 	}
 }
 
+func degradedScopes(qs []diagnose.Quality) []string {
+	var out []string
+	for _, q := range qs {
+		degraded := q.Status != "ok" ||
+			(q.LostEvents != nil && *q.LostEvents > 0) ||
+			(q.MapFull != nil && *q.MapFull > 0) ||
+			(q.MissingPair != nil && *q.MissingPair > 0) ||
+			(q.ReadErr != nil && *q.ReadErr > 0) ||
+			(q.LateEvents != nil && *q.LateEvents > 0) ||
+			len(q.Reasons) > 0
+		if degraded {
+			out = append(out, q.Scope)
+		}
+	}
+	return out
+}
+
+// computeCauseStackCoverage aligns strictly with internal/collect/stack_coverage_test.go:
+// sample reason matches the attributed cause, at least one stack (kernel or user) is non-empty,
+// and sample time falls within an interval of the attributed cause's evidence.
+func computeCauseStackCoverage(r diagnose.Report) causeStackCoverage {
+	cov := causeStackCoverage{TotalSamples: len(r.StackSamples)}
+	if r.Status != "attributed" || r.SuspectedCause == nil || len(r.StackSamples) == 0 {
+		return cov
+	}
+	var wantReason string
+	var matchMetric func(string) bool
+	switch *r.SuspectedCause {
+	case "futex_wait":
+		wantReason = "futex_sleep"
+		matchMetric = func(m string) bool { return m == diagnose.Futex }
+	case "slow_syscall":
+		wantReason = "syscall"
+		matchMetric = func(m string) bool { return strings.HasPrefix(m, diagnose.SyscallPrefix) }
+	case "direct_reclaim":
+		wantReason = "reclaim"
+		matchMetric = func(m string) bool { return m == diagnose.Reclaim }
+	case "block_io":
+		wantReason = "pread_sleep"
+		matchMetric = func(m string) bool { return m == diagnose.Sleep || m == diagnose.Block }
+	default:
+		return cov
+	}
+	cov.MatchedReason = wantReason
+	attributedIDs := make(map[string]bool, len(r.EvidenceIDs))
+	for _, id := range r.EvidenceIDs {
+		attributedIDs[id] = true
+	}
+	// Restrict to metrics actually cited by the attributed verdict (e.g. syscall:clock_nanosleep, not unrelated syscall:read).
+	citedMetrics := make(map[string]bool)
+	for _, e := range r.Evidence {
+		if attributedIDs[e.ID] && matchMetric(e.Metric) {
+			citedMetrics[e.Metric] = true
+		}
+	}
+	var spans []diagnose.Span
+	for _, e := range r.Evidence {
+		if r.Victim.TID != nil && (e.Object.TID == nil || *e.Object.TID != *r.Victim.TID) {
+			continue
+		}
+		if len(citedMetrics) > 0 {
+			if !citedMetrics[e.Metric] {
+				continue
+			}
+		} else if !matchMetric(e.Metric) {
+			continue
+		}
+		spans = append(spans, e.Window)
+	}
+	for _, s := range r.StackSamples {
+		if s.Reason != wantReason {
+			continue
+		}
+		if len(r.StackFrames[s.KernelID]) == 0 && len(r.StackFrames[s.UserID]) == 0 {
+			continue
+		}
+		if inAnySpan(s.TimeUS, spans) {
+			cov.ValidCauseSamples++
+		}
+	}
+	return cov
+}
+
 func buildVerdict(c CaseInput) verdictView {
 	r := c.Report
 	return verdictView{
-		Status:          r.Status,
-		SuspectedCause:  r.SuspectedCause,
-		RuleID:          r.RuleID,
-		EvidenceIDs:     r.EvidenceIDs,
-		Reasons:         r.Reasons,
-		RequiredRoles:   requiredRolesFor(r),
-		WindowDurations: r.WindowDurations,
-		Markdown:        diagnose.RenderMarkdown(r),
-		Explanation:     explain.Offline(r),
-		TruthCause:      c.TruthCause,
+		Status:             r.Status,
+		SuspectedCause:     r.SuspectedCause,
+		RuleID:             r.RuleID,
+		EvidenceIDs:        r.EvidenceIDs,
+		Reasons:            r.Reasons,
+		RequiredRoles:      requiredRolesFor(r),
+		DegradedScopes:     degradedScopes(r.DataQuality),
+		CauseStackCoverage: computeCauseStackCoverage(r),
+		WindowDurations:    r.WindowDurations,
+		Markdown:           diagnose.RenderMarkdown(r),
+		Explanation:        explain.Offline(r),
+		TruthCause:         c.TruthCause,
 	}
 }
 
@@ -339,9 +441,10 @@ func inAnySpan(t int64, spans []diagnose.Span) bool {
 	return false
 }
 
-func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Span) stackSummaryView {
+func buildStackSummary(facts diagnose.Facts, reqSpans, anyWaitSpans []diagnose.Span) stackSummaryView {
 	out := stackSummaryView{
 		TotalSamples: len(facts.StackSamples),
+		ByReason:     map[string]int{},
 		TopPaths:     []stackPathView{},
 	}
 	for _, q := range facts.DataQuality {
@@ -356,7 +459,7 @@ func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Spa
 	}
 	type pair struct{ k, u int32 }
 	counts := map[pair]int{}
-	inCause := map[pair]int{}
+	pathReasons := map[pair]map[string]int{}
 	out.FirstUS = facts.StackSamples[0].TimeUS
 	out.LastUS = facts.StackSamples[0].TimeUS
 	for _, s := range facts.StackSamples {
@@ -368,28 +471,31 @@ func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Spa
 		}
 		p := pair{s.KernelID, s.UserID}
 		counts[p]++
+		reason := s.Reason
+		if reason == "" {
+			reason = "unspecified"
+		}
+		out.ByReason[reason]++
+		if pathReasons[p] == nil {
+			pathReasons[p] = map[string]int{}
+		}
+		pathReasons[p][reason]++
 		if inAnySpan(s.TimeUS, reqSpans) {
 			out.InRequestCount++
 		}
-		if inAnySpan(s.TimeUS, causeSpans) {
-			out.InCauseCount++
-			inCause[p]++
+		if inAnySpan(s.TimeUS, anyWaitSpans) {
+			out.InAnyWaitCount++
 		}
 	}
 	type entry struct {
 		p pair
 		n int
-		c int
 	}
 	var list []entry
 	for p, n := range counts {
-		list = append(list, entry{p: p, n: n, c: inCause[p]})
+		list = append(list, entry{p: p, n: n})
 	}
-	// Rank cause-overlapping stack paths first, then by total count.
 	sort.Slice(list, func(i, j int) bool {
-		if list[i].c != list[j].c {
-			return list[i].c > list[j].c
-		}
 		if list[i].n != list[j].n {
 			return list[i].n > list[j].n
 		}
@@ -423,8 +529,11 @@ func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Spa
 			fv := stackFrameView{Addr: hex}
 			if sym, ok := facts.StackSymbols[hex]; ok {
 				fv.Symbol = sym.Symbol
+				fv.NearestSymbol = sym.NearestSymbol
 				fv.Module = sym.Module
 				fv.Offset = sym.Offset
+				fv.BuildID = sym.BuildID
+				fv.FileOffset = sym.FileOffset
 				fv.Status = sym.Status
 			} else {
 				fv.Status = "raw_addr"
@@ -438,7 +547,7 @@ func buildStackSummary(facts diagnose.Facts, reqSpans, causeSpans []diagnose.Spa
 			KernelID:     e.p.k,
 			UserID:       e.p.u,
 			Count:        e.n,
-			InCauseCount: e.c,
+			Reasons:      pathReasons[e.p],
 			TotalSamples: out.TotalSamples,
 			KernelFrames: resolve(e.p.k),
 			UserFrames:   resolve(e.p.u),
@@ -453,7 +562,7 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 	var baseP99 int64
 	var pageFaults *int64
 	var reqs, timing []diagnose.Evidence
-	var reqSpans, causeSpans []diagnose.Span
+	var reqSpans, anyWaitSpans []diagnose.Span
 
 	for _, e := range facts.Evidence {
 		switch {
@@ -480,7 +589,7 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 					e.Metric == diagnose.Block || e.Metric == diagnose.Sleep ||
 					e.Metric == diagnose.Futex || e.Metric == diagnose.Reclaim ||
 					strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) {
-					causeSpans = append(causeSpans, e.Window)
+					anyWaitSpans = append(anyWaitSpans, e.Window)
 				}
 			}
 		}
@@ -540,7 +649,6 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 
 	var slowViews []slowReqView
 	if facts.Ruleset == "window.v1" && len(reqs) == 0 {
-		// Thread-window mode: show the full observation window as one inspectable timeline item.
 		sort.Slice(timing, func(i, j int) bool {
 			if timing[i].Window.StartUS == timing[j].Window.StartUS {
 				return timing[i].ID < timing[j].ID
@@ -609,7 +717,7 @@ func buildCasePayload(c CaseInput, blind bool) casePayload {
 		PageFaults:      pageFaults,
 		Buckets:         buckets,
 		SlowRequests:    slowViews,
-		Stacks:          buildStackSummary(facts, reqSpans, causeSpans),
+		Stacks:          buildStackSummary(facts, reqSpans, anyWaitSpans),
 		DataQuality:     facts.DataQuality,
 	}
 	if !blind {
