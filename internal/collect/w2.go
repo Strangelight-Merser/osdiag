@@ -69,6 +69,15 @@ func (p *Probe) decodeStack(raw []byte) error {
 	order := binary.LittleEndian
 	s := diagnose.StackSample{TimeUS: int64(order.Uint64(raw)/1000) - p.OriginUS,
 		KernelID: int32(order.Uint32(raw[8:])), UserID: int32(order.Uint32(raw[12:]))}
+	reasons := [...]string{"background", "syscall", "futex_sleep", "pread_sleep", "reclaim"}
+	reason := order.Uint32(raw[16:])
+	if reason >= uint32(len(reasons)) {
+		return fmt.Errorf("unknown stack reason %d", reason)
+	}
+	s.Reason = reasons[reason]
+	if nr := int32(order.Uint32(raw[24:])); nr >= 0 {
+		s.Syscall = currentSyscall(uint32(nr))
+	}
 	for _, id := range []int32{s.KernelID, s.UserID} {
 		if id < 0 || p.stackFrames[id] != nil {
 			continue
@@ -83,13 +92,15 @@ func (p *Probe) decodeStack(raw []byte) error {
 		}
 		p.stackFrames[id] = frames[:n]
 	}
+	buildStackID := int32(order.Uint32(raw[20:]))
+	s.MappingStackID = &buildStackID
 	p.samples = append(p.samples, s)
 	return nil
 }
 
-func (p *Probe) appendStacks(f *diagnose.Facts) {
+func (p *Probe) appendStacks(f *diagnose.Facts, assigned bool) {
 	for _, s := range p.samples {
-		if s.TimeUS >= f.Window.StartUS && s.TimeUS < f.Window.EndUS {
+		if assigned || s.TimeUS >= f.Window.StartUS && s.TimeUS < f.Window.EndUS {
 			f.StackSamples = append(f.StackSamples, s)
 			for _, id := range []int32{s.KernelID, s.UserID} {
 				if id < 0 {

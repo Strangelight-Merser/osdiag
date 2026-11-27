@@ -32,26 +32,52 @@ static __always_inline void emit_span(__u64 start, __u64 end, __u32 kind, __u32 
 }
 
 // The controller opens a five-second window after repeated slow requests.
-// Only the target thread writes sample slots, at most one per 100ms.
+// Divide each 1.5s cycle into six 250ms slices. Each reason owns a slice;
+// the sixth can be spent by any event. The global guard bounds cost even
+// across slice boundaries; at least 150ms of each reserved slice is usable
+// regardless of the preceding trigger. Timers belong to the selected TID,
+// so migration cannot reset a budget.
+#include "mapping.h"
+enum sample_reason { SAMPLE_BACKGROUND, SYSCALL_SLEEP, FUTEX_SLEEP, PREAD_SLEEP, RECLAIM_SAMPLE, N_REASONS };
 typedef __u64 stack_ips[32];
-TABLE(stacks, BPF_MAP_TYPE_STACK_TRACE, 256, stack_ips);
+TABLE(stacks, BPF_MAP_TYPE_STACK_TRACE, 4096, stack_ips);
 TABLE(stack_until, BPF_MAP_TYPE_ARRAY, 1, __u64);
-struct sample_stats { __u64 last, ok, failed, lost; };
+struct sample_stats {
+    __u64 last, ok, failed, lost;
+    __u64 kernel_errno[134], user_errno[134];
+};
 TABLE(stack_stats, BPF_MAP_TYPE_ARRAY, 1, struct sample_stats);
-struct stack_event { __u64 timestamp; __s32 kernel, user; };
-static __always_inline void sample(void *ctx, __u64 now)
+struct stack_event {
+    __u64 timestamp;
+    __s32 kernel, user;
+    __u32 reason;
+    __s32 build_id, syscall_nr;
+    __u32 pad;
+};
+_Static_assert(sizeof(struct stack_event) == 32, "stack record layout");
+static __always_inline void sample(void *ctx, __u64 now, __u32 reason, struct w2_state *w)
 {
     __u32 zero = 0;
     __u64 *until = bpf_map_lookup_elem(&stack_until, &zero);
-    if (!until || now >= *until) return;
+    if (!until || now >= *until || reason >= N_REASONS) return;
     struct sample_stats *s = bpf_map_lookup_elem(&stack_stats, &zero);
-    if (!s || now - s->last < 100000000) return;
+    // Rotate the order every cycle so a periodic source does not always
+    // see its reservation at the same phase of its workload.
+    __u64 tick = now / 250000000ULL;
+    __u32 slot = (tick + tick / (N_REASONS + 1)) % (N_REASONS + 1);
+    if (slot != reason && slot != N_REASONS) return;
+    if (!s || now - s->last < 100000000ULL) return;
     s->last = now;
-    struct stack_event e = { .timestamp = now };
+    struct stack_event e = { .timestamp = now, .reason = reason,
+                             .syscall_nr = w && w->enter ? (__s32)w->nr : -1 };
     e.kernel = bpf_get_stackid(ctx, &stacks, 0);
     e.user = bpf_get_stackid(ctx, &stacks, BPF_F_USER_STACK);
+    e.build_id = bpf_get_stackid(ctx, &user_build_stacks, BPF_F_USER_STACK);
     s->ok += (e.kernel >= 0) + (e.user >= 0);
     s->failed += (e.kernel < 0) + (e.user < 0);
+    __u32 k = -(__u32)e.kernel, u = -(__u32)e.user;
+    if (e.kernel < 0 && k < 134) s->kernel_errno[k]++;
+    if (e.user < 0 && u < 134) s->user_errno[u]++;
     if (bpf_ringbuf_output(&events, &e, sizeof(e), 0)) s->lost++;
 }
 
@@ -62,7 +88,7 @@ static __always_inline int reclaim_start(struct bpf_raw_tracepoint_args *ctx, __
     struct w2_state *w = worker_state();
     __u64 now = bpf_ktime_get_ns();
     if (w && reclaim_begin(&w->reclaim[memcg], now)) pair_error(RECLAIM, 1);
-    sample(ctx, now);
+    sample(ctx, now, RECLAIM_SAMPLE, w);
     return 0;
 }
 static __always_inline int reclaim_finish(__u32 memcg)

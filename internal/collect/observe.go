@@ -71,6 +71,7 @@ type window struct {
 }
 
 type snapshot struct {
+	context cpuContext
 	at      time.Time
 	total   uint64
 	q       Quality
@@ -80,8 +81,11 @@ type snapshot struct {
 // Maps stay attached and cumulative. Reads are sequential, so individual TID
 // deltas can straddle a window boundary relative to the per-CPU total.
 func read(p *Probe) (snapshot, error) {
-	s := snapshot{at: time.Now().UTC(), threads: make(map[uint32]schedThreadCount)}
+	s := snapshot{threads: make(map[uint32]schedThreadCount)}
 	var err error
+	if p.procTarget != 0 && p.faultPath == "" {
+		s.context = readCPUContext(p.procTarget)
+	}
 	s.total, s.q, err = p.totals()
 	if err != nil {
 		return s, err
@@ -179,8 +183,11 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 		}
 	}
 	startUS := MonoUS() - p.OriginUS
+	old.at = time.Now().UTC()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	pending := pendingEvents{observationStart: startUS}
+	var previousBoundaryError bool
 	enc := json.NewEncoder(out)
 	for i := 0; windows == 0 || i < windows; i++ {
 		select {
@@ -188,17 +195,40 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 			return nil
 		case <-ticker.C:
 		}
+		var before, counters qualityCounters
+		if tid != 0 {
+			before, err = p.readProbeCounters()
+			if err != nil {
+				return err
+			}
+		}
+		endUS := MonoUS() - p.OriginUS
+		cutoffTime := time.Now().UTC()
+		span := diagnose.Span{StartUS: startUS, EndUS: endUS}
+		if tid != 0 {
+			counters, err = p.readQuality()
+			if err != nil {
+				return err
+			}
+		}
 		cur, err := read(p)
 		if err != nil {
 			return err
 		}
+		cur.at = cutoffTime
 		w := diff(old, cur, top)
 		w.Waits, err = p.Drain()
 		if err != nil {
 			return err
 		}
-		endUS := MonoUS() - p.OriginUS
-		span := diagnose.Span{StartUS: startUS, EndUS: endUS}
+		batch, batchQuality := pending.take(eventBatch{w.Waits, p.intervals, p.samples}, span)
+		currentBoundaryError := boundaryErrors(before, counters)
+		if currentBoundaryError || previousBoundaryError {
+			batchQuality.Status = "unavailable"
+			batchQuality.Reasons = []string{"error_at_window_boundary"}
+		}
+		previousBoundaryError = currentBoundaryError
+		w.Waits, p.intervals, p.samples = batch.waits, batch.intervals, batch.samples
 		v := diagnose.Object{}
 		if pid != 0 {
 			v.TGID = &pid
@@ -214,7 +244,7 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 			return err
 		}
 		if tid != 0 && !exited {
-			f, err = p.Facts(v, span, Baseline{}, nil, w.Waits)
+			f, err = p.facts(v, span, Baseline{}, nil, w.Waits, counters, true)
 			if err != nil {
 				return err
 			}
@@ -229,13 +259,19 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 					return err
 				}
 			}
+			f.DataQuality = append(f.DataQuality, batchQuality)
 			w.Evidence, w.ProbeTotals = f.Evidence, f.DataQuality
 			w.StackSamples, w.StackFrames = f.StackSamples, f.StackFrames
 			w.StackSymbols, w.StackFrameKeys = f.StackSymbols, f.StackFrameKeys
 			p.intervals = p.intervals[:0]
 			p.samples = p.samples[:0]
 		} else if !exited {
-			f.DataQuality = []diagnose.Quality{schedWindowQuality(w.Quality)}
+			f.DataQuality = []diagnose.Quality{schedWindowQuality(w.Quality), batchQuality}
+			w.ProbeTotals = f.DataQuality
+			if pid != 0 {
+				appendCPUContext(&f, old.context, cur.context)
+				w.Evidence, w.ProbeTotals = f.Evidence, f.DataQuality
+			}
 		}
 		f.Ruleset = diagnose.WindowRuleset
 		f.StartTimeTicks = w.StartTimeTicks

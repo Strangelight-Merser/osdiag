@@ -57,13 +57,21 @@ func (p *Probe) decodeInterval(raw []byte) error {
 }
 
 func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, requests []diagnose.Span, waits []Wait) (diagnose.Facts, error) {
+	counters, err := p.readQuality()
+	if err != nil {
+		return diagnose.Facts{}, err
+	}
+	return p.facts(v, window, base, requests, waits, counters, false)
+}
+
+func (p *Probe) facts(v diagnose.Object, window diagnose.Span, base Baseline, requests []diagnose.Span, waits []Wait, counters qualityCounters, assigned bool) (diagnose.Facts, error) {
 	f := diagnose.Facts{SchemaVersion: diagnose.SchemaVersion, Ruleset: diagnose.Ruleset, Origin: "kernel_run", Victim: v, Window: window}
 	if base.Samples != 0 {
 		f.Evidence = []diagnose.Evidence{{ID: "baseline", Window: base.Window, Object: v, Metric: diagnose.Baseline, Value: base.P99, Unit: "us", Samples: base.Samples, Sources: []string{"lab:request"}}}
 		f.DataQuality = append(f.DataQuality, diagnose.Quality{Scope: "request", Status: "ok", Reasons: []string{}})
 	}
 	add := func(e diagnose.Evidence) {
-		if e.Window.EndUS <= e.Window.StartUS || e.Window.EndUS <= window.StartUS || e.Window.StartUS >= window.EndUS {
+		if e.Window.EndUS <= e.Window.StartUS || !assigned && (e.Window.EndUS <= window.StartUS || e.Window.StartUS >= window.EndUS) {
 			return
 		}
 		e.ID = strconv.Itoa(len(f.Evidence))
@@ -83,7 +91,7 @@ func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 			m = diagnose.WakeWait
 			sources = []string{"sched:sched_wakeup", "sched:sched_switch"}
 		}
-		add(diagnose.Evidence{Object: diagnose.Object{TID: &tid, CPU: &cpu}, Window: diagnose.Span{StartUS: w.StartUS, EndUS: w.EndUS}, Metric: m, Sources: sources})
+		add(diagnose.Evidence{Object: diagnose.Object{TID: &tid, CPU: &cpu}, Window: diagnose.Span{StartUS: w.StartUS, EndUS: w.EndUS}, Metric: m, Rewoken: w.Rewoken, Sources: sources})
 		for _, r := range w.Runs {
 			peer := r.TID
 			add(diagnose.Evidence{Object: diagnose.Object{TID: &peer, CPU: &cpu}, Window: diagnose.Span{StartUS: r.StartUS, EndUS: r.EndUS}, Metric: diagnose.CPURun, Sources: []string{"sched:sched_switch"}})
@@ -93,10 +101,8 @@ func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 		e.Object = v
 		add(e)
 	}
-	if err := p.windowQuality(&f); err != nil {
-		return f, err
-	}
+	p.windowQuality(&f, counters)
 	p.addFaults(&f)
-	p.appendStacks(&f)
+	p.appendStacks(&f, assigned)
 	return f, nil
 }
