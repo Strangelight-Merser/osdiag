@@ -53,6 +53,7 @@ func run() error {
 		fs := flag.NewFlagSet("lab-run", flag.ContinueOnError)
 		cpu := fs.Int("cpu", 0, "worker CPU")
 		rounds := fs.Int("rounds", 250000, "integer rounds per request")
+		other := fs.Int("control-peer-cpu", -1, "record healthy and different-core HTTP controls with a peer on this CPU")
 		dir := fs.String("data-dir", "", "directory for the dedicated direct-read file")
 		out := fs.String("out", "build/recordings", "recording directory")
 		if err := fs.Parse(os.Args[2:]); err != nil {
@@ -63,6 +64,9 @@ func run() error {
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
+		if *other >= 0 {
+			return labsvc.RecordControls(ctx, *cpu, *other, *rounds, *out)
+		}
 		return labsvc.Record(ctx, *cpu, *rounds, *dir, *out)
 	case "cpu-bench":
 		fs := flag.NewFlagSet("cpu-bench", flag.ContinueOnError)

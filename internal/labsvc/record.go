@@ -73,16 +73,32 @@ func Record(ctx context.Context, cpu, rounds int, dir, out string) error {
 	if rounds < 1 {
 		return fmt.Errorf("rounds must be positive")
 	}
-	oldProcs := runtime.GOMAXPROCS(0)
-	if oldProcs < 6 {
-		runtime.GOMAXPROCS(6)
-		defer runtime.GOMAXPROCS(oldProcs)
-	}
 	file, err := dataFile(dir)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	return recordPhases(ctx, cpu, rounds, out, file, []string{"baseline", "cpu", "io"}, -1)
+}
+
+// RecordControls measures the same HTTP worker with a clean baseline and a
+// competitor pinned to a different CPU. No phase performs disk reads.
+func RecordControls(ctx context.Context, cpu, otherCPU, rounds int, out string) error {
+	if otherCPU < 0 || cpu == otherCPU {
+		return fmt.Errorf("choose distinct worker and competitor CPUs")
+	}
+	return recordPhases(ctx, cpu, rounds, out, nil, []string{"baseline", "healthy", "other_cpu"}, otherCPU)
+}
+
+func recordPhases(ctx context.Context, cpu, rounds int, out string, file *os.File, phases []string, otherCPU int) error {
+	if rounds < 1 {
+		return fmt.Errorf("rounds must be positive")
+	}
+	oldProcs := runtime.GOMAXPROCS(0)
+	if oldProcs < 6 {
+		runtime.GOMAXPROCS(6)
+		defer runtime.GOMAXPROCS(oldProcs)
+	}
 	origin := collect.MonoUS()
 	s, err := serve(cpu, rounds, origin, file)
 	if err != nil {
@@ -93,7 +109,7 @@ func Record(ctx context.Context, cpu, rounds int, dir, out string) error {
 		return err
 	}
 	var base collect.Baseline
-	for _, phase := range []string{"baseline", "cpu", "io"} {
+	for _, phase := range phases {
 		err := func() error {
 			p, err := collect.StartRecording(s.worker.TID)
 			if err != nil {
@@ -107,6 +123,18 @@ func Record(ctx context.Context, cpu, rounds int, dir, out string) error {
 				stop, err = cpuPressure(cpu)
 				if err != nil {
 					return err
+				}
+			case "other_cpu":
+				id, done, err := interfere(otherCPU)
+				if err != nil {
+					return err
+				}
+				stop = func() error {
+					busy := done()
+					if id.CPU != uint32(otherCPU) || busy < 8_000_000 {
+						return fmt.Errorf("different-core control: CPU %d, %d us CPU time", id.CPU, busy)
+					}
+					return nil
 				}
 			case "io":
 				stop = diskPressure(ctx, file)
