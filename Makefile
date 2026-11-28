@@ -67,3 +67,7 @@ test-matrix: build-arm64 build-amd64
 .PHONY: test-redis
 test-redis: build-arm64 build-amd64
 	bash scripts/test_redis_intervention.sh
+
+.PHONY: test-stress
+test-stress: build-arm64 build-amd64
+	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_stress_recovery.sh

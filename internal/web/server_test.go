@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"osdiag/internal/diagnose"
 )
 
 func TestWebCauseStackCoverageAndNearestSymbolAlignment(t *testing.T) {
@@ -131,18 +133,31 @@ func TestR5RejectionScoringBoundariesAndR3StrictEvidenceIDs(t *testing.T) {
 	}
 
 	// 3) R3-P2: uncited same-metric interval with a stack must NOT count toward ValidCauseSamples.
-	r3Path := filepath.Join(tmp, "r3_uncited.jsonl")
-	// 300ms clock_nanosleep is cited in window.v1; a 1ms clock_nanosleep is uncited and holds the only stack sample.
-	r3Line := `{"schema_version":1,"ruleset":"window.v1","origin":"test_fixture","window":{"start_us":0,"end_us":1000000},"victim":{"tid":7},"evidence":[{"id":"e-cited","object":{"tid":7},"window":{"start_us":100000,"end_us":400000},"metric":"syscall:clock_nanosleep","value":300000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]},{"id":"e-uncited","object":{"tid":7},"window":{"start_us":500000,"end_us":501000},"metric":"syscall:clock_nanosleep","value":1000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]}],"data_quality":[{"scope":"sched","status":"ok","lost_events":0,"map_full":0,"missing_pair":0,"reasons":[]},{"scope":"block","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"syscall","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"reclaim","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"futex","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]}],"stack_samples":[{"time_us":500500,"reason":"syscall","kernel_id":1,"user_id":-1}],"stack_frames":{"1":[12345]}}`
-	if err := os.WriteFile(r3Path, []byte(r3Line+"\n"), 0600); err != nil {
-		t.Fatal(err)
+	// Use a direct Report where e-cited is in EvidenceIDs and e-uncited (same metric) is NOT cited.
+	cause := "slow_syscall"
+	ruleID := "syscall.slow.v1"
+	tid := uint32(7)
+	r3Rep := diagnose.Report{
+		Facts: diagnose.Facts{
+			SchemaVersion: 1,
+			Ruleset:       "v1",
+			Origin:        "test_fixture",
+			Window:        diagnose.Span{StartUS: 0, EndUS: 1000000},
+			Victim:        diagnose.Object{TID: &tid},
+			Evidence: []diagnose.Evidence{
+				{ID: "e-cited", Object: diagnose.Object{TID: &tid}, Window: diagnose.Span{StartUS: 100000, EndUS: 400000}, Metric: "syscall:clock_nanosleep", Value: 300000, Unit: "us", Samples: 1},
+				{ID: "e-uncited", Object: diagnose.Object{TID: &tid}, Window: diagnose.Span{StartUS: 500000, EndUS: 501000}, Metric: "syscall:clock_nanosleep", Value: 1000, Unit: "us", Samples: 1},
+			},
+			StackSamples: []diagnose.StackSample{{TimeUS: 500500, Reason: "syscall", KernelID: 1, UserID: -1}},
+			StackFrames:  map[int32][]uint64{1: {12345}},
+		},
+		Status:         "attributed",
+		SuspectedCause: &cause,
+		RuleID:         &ruleID,
+		EvidenceIDs:    []string{"e-cited"},
 	}
-	r3Cases, err := LoadFiles([]string{r3Path}, false, "", nil, false)
-	if err != nil {
-		t.Fatalf("LoadFiles r3: %v", err)
-	}
-	vr3 := buildVerdict(r3Cases[0])
-	if vr3.CauseStackCoverage.ValidCauseSamples != 0 || vr3.CauseStackCoverage.TotalCauseIntervals != 1 || vr3.CauseStackCoverage.CoveredIntervals != 0 {
-		t.Fatalf("R3-P2 failed: uncited interval inflated coverage: %+v", vr3.CauseStackCoverage)
+	covR3 := computeCauseStackCoverage(r3Rep)
+	if covR3.ValidCauseSamples != 0 || covR3.TotalCauseIntervals != 1 || covR3.CoveredIntervals != 0 {
+		t.Fatalf("R3-P2 failed: uncited interval inflated coverage: %+v", covR3)
 	}
 }

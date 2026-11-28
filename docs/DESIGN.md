@@ -137,12 +137,10 @@
 - **真实内核 `kernel_run`（ARM64 LinuxKit 6.12.76，计分 19 样本）**：覆盖 5 类请求级正例 + 外部同核正例（8 正例），以及健康 HTTP、异核竞争、预热页缓存读、祖先 cgroup 配额混淆、低载短睡眠 Python（11 负例）。实测**条件准确率 10/10（100.0%）**、**假阳性率 FPR 0/11（0.0%）**、**正例有效覆盖率 8/8（100.0%）**；全部录制的 `osdiag replay` 逐字节一致，退出后 `bpftool` prog/map/link ID 零残留。
 - **冻结算法边界 `test_fixture`（28 用例）**：覆盖 `v1` 与 `window.v1` 五类正例、健康/短睡眠、`cache_hit`、`read_eagain`、异核、双因叠加、79%/80% 覆盖边界、配额/IRQ 混淆、四类质量退化，**28/28（100.0%）**全部通过。
 
-### 5.6 真实服务（Redis 7.2）单变量因果干预（`make test-redis`）
+### 5.6 真实服务（Redis 7.2）单变量因果干预与高压退化恢复（`make test-redis` / `make test-stress`）
 
-在未修改源码、零业务埋点的官方 `redis-server 7.2.14` 上，通过 `osdiag observe --pid --tid --diagnose` 配合独立 RESP2 客户端完成 6 阶段单变量因果干预（详见 [redis-intervention.md](redis-intervention.md) 与 [redis_intervention.jsonl](../testdata/recordings/redis_intervention.jsonl)）：
-- **干预 A（移走竞争者 S2 → S3）**：同核竞争（S2）P99 **3,937 µs**，3/3 正式窗归因 `cpu_contention`；仅把竞争者迁至异核（S3）后 P99 回落至 **577 µs**（基线 S1 为 570 µs），3/3 解除竞争归因；
-- **干预 B（放宽配额 S4 → S5）**：同核竞争叠加 15% 祖先配额（S4）P99 **72,367 µs**，3/3 诚实拒判 `cgroup_quota_confounded`；仅放宽配额保留同核竞争（S5）后 P99 回落至 **3,803 µs**，3/3 切换为唯一 `cpu_contention`；
-- **纯配额对照（S6）**：异核 + 15% 配额 P99 **85,609 µs**，零 `cpu_contention` 误报，保留父组节流证据。文中同时如实记录 25% 配额下的保守边界反例。
+- **Redis 7.2 六阶段因果干预**：在未修改源码、零业务埋点的官方 `redis-server 7.2.14` 上，通过 `osdiag observe --pid --tid --diagnose` 配合独立 RESP2 客户端完成 6 阶段单变量因果干预，并归档完整客户端直方图（`testdata/recordings/redis_client_metrics.json`）与 25% 配额边界记录（`testdata/recordings/redis_quota25_boundary.jsonl`、`redis_quota25_mixed_run.tar.gz`，详见 [redis-intervention.md](redis-intervention.md)）。
+- **高压退化与恢复（`make test-stress`）**：在同一采集器实例上先施加高频调度压力，第 3–6 窗真实记录 `lost_events` 并诚实拒判；停止压力后第 7–9 窗平滑恢复 `slow_syscall` 归因，全部 9 窗回放逐字节一致、退出后 BPF 零残留（详见 [stress-recovery.md](stress-recovery.md)）。
 
 ### 5.7 当前已知局限与后续补齐计划
 - **架构验证边界**：`linux/amd64` 已通过交叉编译与静态 ELF 校验，原生 ARM64 和 x86_64 openEuler 6.6 的 CO-RE 加载、挂载和运行仍待对应环境实测。
@@ -163,7 +161,7 @@
 
 - **构建产物**：`dist/osdiag-linux-arm64`（AArch64 静态 ELF）、`dist/osdiag-linux-amd64`（X86-64 静态 ELF）。
 - **退出清理保证**：`test-e2e`、`test-w2` 和开销基准比对运行前后全机 BPF program、link、map 的 ID 集合。`test-smoke` 单独检查基础观察进程收到 SIGTERM 后调度程序及关联 link 卸载。`test-cpu` 核对定向调度程序与 link。E2E 脚本另行卸载实验文件系统、恢复 I/O 限速并释放两层 loop 设备。
-- **一键复现入口**：`make test-smoke`、`make test-cpu`、`make test-e2e`、`make test-w2`、`make test-external`、`make test-cgroup`、`make test-overhead`、`make test-matrix`、`make test-redis`。
+- **一键复现入口**：`make test-smoke`、`make test-cpu`、`make test-e2e`、`make test-w2`、`make test-external`、`make test-cgroup`、`make test-overhead`、`make test-matrix`、`make test-redis`、`make test-stress`。
 
 ---
 
@@ -200,6 +198,10 @@
 | `8de247d` | 2026-11-27 | OpenAI Codex / GPT-6 | 取消无时间关联组配额唯一归因、保守上界 quota/IRQ 混淆门控、三类采栈全断言、当前版本 4 档 × 4 轮开销重测与 `cgroup_confounded.jsonl` 归档（R1/R2/R6） | 已复核全量 diff | `go vet/test`、smoke/e2e/w2/external/cgroup、16 窗开销基准与双架构静态 ELF 全部通过，BPF 零残留 |
 | `a840ea0` | 2026-11-27 | OpenAI Codex / GPT-6 | 冻结算法边界验证集（`matrix_test.go`）、真实内核正负场景采集脚本（`test_kernel_matrix.sh`/`eval_matrix.py`）与两层分离评估报告 | 已复核并定位两项真实问题 | 暴露 `window.v1` 高频短睡眠误报与健康窗口契约对齐需求，实跑 BPF 零残留 |
 | `12ef4d2` | 2026-11-27 | OpenAI Codex / GPT-6 | 未修改 Redis 7.2 六阶段单变量因果干预脚本、独立 RESP2 客户端、归档录制 `redis_intervention.jsonl` 与实验报告 | 已复核全量对照与 25% 配额边界说明 | 18 个正式窗、24 份现场/保存/回放逐字节一致，BPF 零残留 |
+| `1eed644` | 2026-11-27 | Antigravity (Gemini) | `window.v1` 短睡眠误报修复、28 项冻结矩阵、答辩脚本 `DEFENSE-SCRIPT.md` 与文档对齐 | 已复核并重跑全量矩阵与 Redis 干预 | 真实内核 10/10 条件准确率、0% FPR、8/8 覆盖、28/28 冻结通过 |
+| `a354206` | 2026-11-28 | OpenAI GPT Pro + OpenAI Codex | `docs/AUDIT-GPT-PRO-R3.md`；归档 GPT Pro 第三轮独立复审（85/100，零 P0，识别 N1/N2/N3/R5） | 自动化抓取并双次核验逐字节稳定 | 原文归档用于 v4.1 闭环 |
+| `ef5b3ef` | 2026-11-28 | Antigravity (Gemini) | `internal/web` 彻底关闭 R5 三个盲测评分绕过、N3 累计计数卡片化、R3-P2 严格引用区间覆盖 | 已单测验证全部 3 项绕过与覆盖边界 | `go vet` 与 `go test -v ./internal/web/...` 全通 |
+| `1c16cb4` | 2026-11-28 | OpenAI Codex (GPT-6) | N1 累计计数真实采样区间与未覆盖缺口门控、N2 完整等待分布与短调用混因保留、Redis 直方图与 25% 边界归档、高压退化恢复实测 | 已复核核心 diff 与 8 项验收 | ARM64 LinuxKit 6.12.76 8 项全通，BPF 零残留 |
 
 *(注：向官方 GitLab 正式提交前，须由团队成员完成代码与文档逐项审阅，并在最终版本更新“人工复核”列及 x86_64 实测结果。)*
 
