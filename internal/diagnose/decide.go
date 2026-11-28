@@ -108,9 +108,10 @@ var reclaim = rule{"memory.direct_reclaim.v1", Reclaim, ""}
 var futex = rule{"futex.wait.v1", "futex_wait", ""}
 
 type chain struct {
-	spans []Span
-	ids   map[string]bool
-	cores map[uint32][]Span
+	longCalls []Span
+	spans     []Span
+	ids       map[string]bool
+	cores     map[uint32][]Span
 }
 type chains map[rule]*chain
 
@@ -233,7 +234,11 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 				parts = without(part, linkedReads)
 			}
 			for _, residual := range parts {
-				c.add(rule{"syscall.slow.v1", "slow_syscall", name}, residual, call.ID)
+				r := rule{"syscall.slow.v1", "slow_syscall", name}
+				c.add(r, residual, call.ID)
+				if call.Window.duration() >= 10000 {
+					c[r].longCalls = append(c[r].longCalls, residual)
+				}
 			}
 		}
 	}

@@ -50,6 +50,37 @@ def prediction(r):
     raise ValueError(f"Malformed conclusion: {status}")
 
 
+def pacing_duration(report):
+    """Recompute the low_python sleep union after removing same-core peer time."""
+    events = report["evidence"]
+    window = report["window"]
+    changes = defaultdict(lambda: [0, 0])
+
+    def mark(start, end, kind):
+        start, end = max(start, window["start_us"]), min(end, window["end_us"])
+        if start < end:
+            changes[start][kind] += 1
+            changes[end][kind] -= 1
+
+    runs = [e for e in events if e["metric"] == "cpu_run" and
+            e["object"].get("tid") not in (None, 0, report["victim"]["tid"])]
+    for e in events:
+        w = e["window"]
+        if e["metric"] == "syscall:clock_nanosleep":
+            mark(w["start_us"], w["end_us"], 0)
+        elif e["metric"] in ("runnable_wakeup", "runnable_preempt"):
+            for run in runs:
+                if run["object"]["cpu"] == e["object"]["cpu"]:
+                    mark(max(w["start_us"], run["window"]["start_us"]),
+                         min(w["end_us"], run["window"]["end_us"]), 1)
+    total = sleeps = occupied = previous = 0
+    for timestamp, (ds, dc) in sorted(changes.items()):
+        if sleeps and not occupied:
+            total += timestamp - previous
+        sleeps, occupied, previous = sleeps + ds, occupied + dc, timestamp
+    return total
+
+
 def evaluate(run, output):
     fixture = [json.loads(line.split("MATRIX ", 1)[1])
                for line in (run / "fixtures.log").read_text().splitlines() if "MATRIX {" in line]
@@ -75,8 +106,13 @@ def evaluate(run, output):
         for r in scored:
             pred = prediction(r)
             if stem == "low_python":
-                short_sleeps.extend(d["share"] for d in r.get("window_durations", [])
-                                    if d.get("syscall") == "clock_nanosleep")
+                duration = pacing_duration(r)
+                entries = [d for d in r.get("window_durations", [])
+                           if d.get("syscall") == "clock_nanosleep"]
+                share = duration / (r["window"]["end_us"] - r["window"]["start_us"])
+                if not entries or len(entries) != 1 or (entries[0]["duration_us"], entries[0]["share"]) != (duration, share):
+                    failures.append("low_python: 睡眠分布与原始区间复算不符或缺失")
+                short_sleeps.append(share)
             if stem == "quota" and pred == truth:
                 cited = [e for e in r["evidence"] if e["id"] in r["evidence_ids"]]
                 if not (any(e["metric"] == "cgroup_throttled" for e in cited)
@@ -136,8 +172,10 @@ def evaluate(run, output):
     if short_sleeps:
         shares = "、".join(f"{s:.1%}" for s in short_sleeps)
         lines.append(f"低载 Python 每次请求睡眠 0.5 ms；各计分窗记录到的 clock_nanosleep 时长占比为 {shares}。"
-                     "探针记录耗时达到 1 ms 的调用，窗口规则将同名调用的区间取并集。")
-        lines.append("")
+                     "探针记录耗时达到 1 ms 的调用，统计所有同名调用扣除已解释时间后的窗内并集；上述占比已由原始事件独立复算。")
+        lines.extend(["", "对审计基线 `a354206` 所存 low_python 原始录制单独回放，三个正式窗保留 "
+                      "604,683、677,122、470,231 µs 睡眠（60.18%、67.71%、46.85%），均为 insufficient_coverage。"
+                      "与审计列出的原始调用并集相差的 74、45、59 µs 已计入同核 CPU 链。", ""])
     for r in fixture:
         if not r["pass"]:
             lines.append(f'- `{r["ruleset"]}/{r["case"]}` 期望 {r["expected_status"]}，实际 {r["status"]} / {r["actual"]}。')

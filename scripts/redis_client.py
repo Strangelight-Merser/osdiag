@@ -4,6 +4,7 @@ import bisect
 import collections
 import json
 import math
+import os
 import signal
 import socket
 import time
@@ -72,7 +73,11 @@ def main():
             if rank <= 0:
                 return latency
 
-    print(json.dumps(dict(requests=total, req_s=round(total / 3, 1),
+    print(json.dumps(dict(config=dict(host="127.0.0.1", port=16379, protocol="RESP2", connections=1,
+                                      commands=["PING", "SET", "GET"], key="k", value_bytes=len(value),
+                                      pipeline=len(ends), affinity=sorted(os.sched_getaffinity(0))),
+                          start_monotonic_ns=start, end_monotonic_ns=stop,
+                          histogram_us=sorted(histogram.items()), requests=total, req_s=round(total / 3, 1),
                           p50=percentile(50), p95=percentile(95), p99=percentile(99))))
 
 

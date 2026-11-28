@@ -17,28 +17,24 @@ type WindowDuration struct {
 }
 
 // A completed chain must explain >=20% of elapsed wall time and >=10ms.
-// For window.v1 slow_syscall, individual syscalls shorter than 10ms are excluded
-// so high-frequency sub-10ms pacing sleeps do not masquerade as slow syscalls.
-// Windows with no qualifying chain do not establish healthy application latency.
+// Short syscalls compete on their full residual wall time, but a standalone
+// slow syscall needs enough residual time from individually long calls.
 func decideWindow(r Report, timing []Evidence) Report {
 	duration := r.Window.duration()
 	minimum := max(int64(10000), 1+(duration-1)/5)
-	filtered := make([]Evidence, 0, len(timing))
-	for _, e := range timing {
-		if strings.HasPrefix(e.Metric, SyscallPrefix) && e.Window.duration() < 10_000 {
-			continue
-		}
-		filtered = append(filtered, e)
-	}
-	c, gap := requestChains(Evidence{Window: r.Window}, filtered, r.Victim, minimum)
-	var winners []rule
+	c, gap := requestChains(Evidence{Window: r.Window}, timing, r.Victim, minimum)
+	var competitors []rule
+	hasCandidate := false
 	for rule, chain := range c {
 		us := spanDuration(union(chain.spans))
 		r.WindowDurations = append(r.WindowDurations, WindowDuration{rule.id, rule.detail, us, float64(us) / float64(duration)})
 		if us < minimum {
 			continue
 		}
-		winners = append(winners, rule)
+		competitors = append(competitors, rule)
+		if rule.cause != "slow_syscall" || spanDuration(union(chain.longCalls)) >= minimum {
+			hasCandidate = true
+		}
 	}
 	sort.Slice(r.WindowDurations, func(i, j int) bool {
 		a, b := r.WindowDurations[i], r.WindowDurations[j]
@@ -47,8 +43,14 @@ func decideWindow(r Report, timing []Evidence) Report {
 		}
 		return a.RuleID < b.RuleID
 	})
+	if !hasCandidate {
+		if gap {
+			return r.reject("unlinked_io")
+		}
+		return r.reject("insufficient_coverage")
+	}
 	ids := map[string]bool{}
-	for _, w := range winners {
+	for _, w := range competitors {
 		for id := range c[w].ids {
 			ids[id] = true
 		}
@@ -57,14 +59,9 @@ func decideWindow(r Report, timing []Evidence) Report {
 		r.EvidenceIDs = append(r.EvidenceIDs, id)
 	}
 	sort.Strings(r.EvidenceIDs)
-	switch len(winners) {
-	case 0:
-		if gap {
-			return r.reject("unlinked_io")
-		}
-		return r.reject("insufficient_coverage")
+	switch len(competitors) {
 	case 1:
-		w := winners[0]
+		w := competitors[0]
 		r.Status = "attributed"
 		r.RuleID = &w.id
 		r.SuspectedCause = &w.cause
