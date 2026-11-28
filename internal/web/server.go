@@ -96,9 +96,11 @@ type stackSummaryView struct {
 }
 
 type causeStackCoverage struct {
-	ValidCauseSamples int    `json:"valid_cause_samples"`
-	TotalSamples      int    `json:"total_samples"`
-	MatchedReason     string `json:"matched_reason,omitempty"`
+	ValidCauseSamples   int    `json:"valid_cause_samples"`
+	TotalSamples        int    `json:"total_samples"`
+	CoveredIntervals    int    `json:"covered_intervals"`
+	TotalCauseIntervals int    `json:"total_cause_intervals"`
+	MatchedReason       string `json:"matched_reason,omitempty"`
 }
 
 type verdictView struct {
@@ -307,11 +309,21 @@ func requiredRolesFor(r diagnose.Report) []string {
 	}
 	if r.Status != "attributed" || r.SuspectedCause == nil {
 		for _, reason := range r.Reasons {
-			if reason == "multiple_supported_causes" {
+			switch reason {
+			case "multiple_supported_causes":
 				return []string{"multiple_causes"}
+			case "cgroup_quota_confounded":
+				return []string{"runnable", "cpu_run", "cgroup_throttled"}
+			case "irq_steal_confounded":
+				return []string{"runnable", "cpu_run", "irq_steal"}
+			case "unlinked_io":
+				return []string{"pread_or_sleep"}
+			case "lost_events", "map_full", "missing_pair", "late_events",
+				"quality_unavailable", "cgroup_unverified", "cpu_accounting_unverified":
+				return []string{"degraded_quality"}
 			}
 		}
-		return []string{"degraded_quality"}
+		return []string{"manual_review"}
 	}
 	switch *r.SuspectedCause {
 	case "cpu_contention":
@@ -324,33 +336,56 @@ func requiredRolesFor(r diagnose.Report) []string {
 		return []string{"syscall"}
 	case "direct_reclaim":
 		return []string{"reclaim"}
-	case "cgroup_throttled":
-		return []string{"cgroup_throttled"}
 	default:
 		return []string{"any_evidence"}
 	}
 }
 
-func degradedScopes(qs []diagnose.Quality) []string {
+// degradedScopes returns only decision-relevant degraded quality scopes for a rejection.
+// Optional scopes such as "stack" never trigger Decide() rejections and are excluded.
+func degradedScopes(r diagnose.Report) []string {
+	reasonSet := make(map[string]bool, len(r.Reasons))
+	for _, rs := range r.Reasons {
+		reasonSet[rs] = true
+	}
 	var out []string
-	for _, q := range qs {
-		degraded := q.Status != "ok" ||
-			(q.LostEvents != nil && *q.LostEvents > 0) ||
-			(q.MapFull != nil && *q.MapFull > 0) ||
-			(q.MissingPair != nil && *q.MissingPair > 0) ||
-			(q.ReadErr != nil && *q.ReadErr > 0) ||
-			(q.LateEvents != nil && *q.LateEvents > 0) ||
-			len(q.Reasons) > 0
-		if degraded {
+	for _, q := range r.DataQuality {
+		if q.Scope == "stack" {
+			continue
+		}
+		match := false
+		switch {
+		case reasonSet["cgroup_unverified"]:
+			match = q.Scope == "cgroup" && q.Status != "ok"
+		case reasonSet["cpu_accounting_unverified"]:
+			match = q.Scope == "cpu_accounting" && q.Status != "ok"
+		case reasonSet["lost_events"]:
+			match = q.LostEvents != nil && *q.LostEvents > 0
+		case reasonSet["map_full"]:
+			match = q.MapFull != nil && *q.MapFull > 0
+		case reasonSet["missing_pair"]:
+			match = q.MissingPair != nil && *q.MissingPair > 0
+		case reasonSet["late_events"]:
+			match = q.LateEvents != nil && *q.LateEvents > 0
+		default:
+			match = q.Status != "ok" ||
+				(q.LostEvents != nil && *q.LostEvents > 0) ||
+				(q.MapFull != nil && *q.MapFull > 0) ||
+				(q.MissingPair != nil && *q.MissingPair > 0) ||
+				(q.ReadErr != nil && *q.ReadErr > 0) ||
+				(q.LateEvents != nil && *q.LateEvents > 0) ||
+				len(q.Reasons) > 0
+		}
+		if match {
 			out = append(out, q.Scope)
 		}
 	}
 	return out
 }
 
-// computeCauseStackCoverage aligns strictly with internal/collect/stack_coverage_test.go:
+// computeCauseStackCoverage aligns strictly with attributed evidence IDs:
 // sample reason matches the attributed cause, at least one stack (kernel or user) is non-empty,
-// and sample time falls within an interval of the attributed cause's evidence.
+// and sample time falls within an interval explicitly cited in r.EvidenceIDs.
 func computeCauseStackCoverage(r diagnose.Report) causeStackCoverage {
 	cov := causeStackCoverage{TotalSamples: len(r.StackSamples)}
 	if r.Status != "attributed" || r.SuspectedCause == nil || len(r.StackSamples) == 0 {
@@ -379,27 +414,18 @@ func computeCauseStackCoverage(r diagnose.Report) causeStackCoverage {
 	for _, id := range r.EvidenceIDs {
 		attributedIDs[id] = true
 	}
-	// Restrict to metrics actually cited by the attributed verdict (e.g. syscall:clock_nanosleep, not unrelated syscall:read).
-	citedMetrics := make(map[string]bool)
-	for _, e := range r.Evidence {
-		if attributedIDs[e.ID] && matchMetric(e.Metric) {
-			citedMetrics[e.Metric] = true
-		}
-	}
 	var spans []diagnose.Span
 	for _, e := range r.Evidence {
-		if r.Victim.TID != nil && (e.Object.TID == nil || *e.Object.TID != *r.Victim.TID) {
+		if !attributedIDs[e.ID] || !matchMetric(e.Metric) {
 			continue
 		}
-		if len(citedMetrics) > 0 {
-			if !citedMetrics[e.Metric] {
-				continue
-			}
-		} else if !matchMetric(e.Metric) {
+		if r.Victim.TID != nil && (e.Object.TID == nil || *e.Object.TID != *r.Victim.TID) {
 			continue
 		}
 		spans = append(spans, e.Window)
 	}
+	cov.TotalCauseIntervals = len(spans)
+	covered := make(map[int]bool)
 	for _, s := range r.StackSamples {
 		if s.Reason != wantReason {
 			continue
@@ -407,10 +433,18 @@ func computeCauseStackCoverage(r diagnose.Report) causeStackCoverage {
 		if len(r.StackFrames[s.KernelID]) == 0 && len(r.StackFrames[s.UserID]) == 0 {
 			continue
 		}
-		if inAnySpan(s.TimeUS, spans) {
+		hit := false
+		for i, sp := range spans {
+			if s.TimeUS >= sp.StartUS && s.TimeUS < sp.EndUS {
+				hit = true
+				covered[i] = true
+			}
+		}
+		if hit {
 			cov.ValidCauseSamples++
 		}
 	}
+	cov.CoveredIntervals = len(covered)
 	return cov
 }
 
@@ -423,7 +457,7 @@ func buildVerdict(c CaseInput) verdictView {
 		EvidenceIDs:        r.EvidenceIDs,
 		Reasons:            r.Reasons,
 		RequiredRoles:      requiredRolesFor(r),
-		DegradedScopes:     degradedScopes(r.DataQuality),
+		DegradedScopes:     degradedScopes(r),
 		CauseStackCoverage: computeCauseStackCoverage(r),
 		WindowDurations:    r.WindowDurations,
 		Markdown:           diagnose.RenderMarkdown(r),
