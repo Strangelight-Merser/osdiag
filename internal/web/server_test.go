@@ -95,3 +95,54 @@ func TestDegradedScopesAndWindowJSONL(t *testing.T) {
 		t.Fatalf("expected window.v1 explanation, got %+v", v.Explanation)
 	}
 }
+
+func TestR5RejectionScoringBoundariesAndR3StrictEvidenceIDs(t *testing.T) {
+	// 1) R5 Bypass #2: sched lost_events + degraded optional stack must only list "sched" in DegradedScopes.
+	tmp := t.TempDir()
+	p := filepath.Join(tmp, "sched_and_stack.jsonl")
+	line := `{"schema_version":1,"ruleset":"window.v1","origin":"test_fixture","window":{"start_us":0,"end_us":1000000},"victim":{"tid":42},"evidence":[{"id":"e1","object":{"tid":42},"window":{"start_us":0,"end_us":900000},"metric":"syscall:clock_nanosleep","value":900000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]}],"data_quality":[{"scope":"sched","status":"partial","lost_events":2,"map_full":0,"missing_pair":0,"reasons":["lost"]},{"scope":"block","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"syscall","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"reclaim","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"futex","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"stack","status":"partial","lost_events":5,"map_full":null,"missing_pair":null,"reasons":["stack_failure"]}]}`
+	if err := os.WriteFile(p, []byte(line+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cases, err := LoadFiles([]string{p}, false, "", nil, false)
+	if err != nil {
+		t.Fatalf("LoadFiles: %v", err)
+	}
+	v := buildVerdict(cases[0])
+	if len(v.DegradedScopes) != 1 || v.DegradedScopes[0] != "sched" {
+		t.Fatalf("R5 bypass #2 failed: expected DegradedScopes=[sched], got %v", v.DegradedScopes)
+	}
+
+	// 2) R5 Bypass #3: real cgroup_confounded.jsonl row 6 must require runnable + cpu_run + cgroup_throttled.
+	cgCases, err := LoadFiles([]string{filepath.Join("..", "..", "testdata", "recordings", "cgroup_confounded.jsonl")}, false, "", nil, false)
+	if err != nil {
+		t.Fatalf("LoadFiles cgroup_confounded.jsonl: %v", err)
+	}
+	if len(cgCases) < 6 {
+		t.Fatalf("expected >=6 windows in cgroup_confounded.jsonl, got %d", len(cgCases))
+	}
+	v6 := buildVerdict(cgCases[5])
+	if v6.Status != "insufficient_evidence" || len(v6.Reasons) != 1 || v6.Reasons[0] != "cgroup_quota_confounded" {
+		t.Fatalf("row 6 unexpected verdict: status=%s reasons=%v", v6.Status, v6.Reasons)
+	}
+	wantRoles := "runnable,cpu_run,cgroup_throttled"
+	if strings.Join(v6.RequiredRoles, ",") != wantRoles {
+		t.Fatalf("R5 bypass #3 failed: expected RequiredRoles=%s, got %v", wantRoles, v6.RequiredRoles)
+	}
+
+	// 3) R3-P2: uncited same-metric interval with a stack must NOT count toward ValidCauseSamples.
+	r3Path := filepath.Join(tmp, "r3_uncited.jsonl")
+	// 300ms clock_nanosleep is cited in window.v1; a 1ms clock_nanosleep is uncited and holds the only stack sample.
+	r3Line := `{"schema_version":1,"ruleset":"window.v1","origin":"test_fixture","window":{"start_us":0,"end_us":1000000},"victim":{"tid":7},"evidence":[{"id":"e-cited","object":{"tid":7},"window":{"start_us":100000,"end_us":400000},"metric":"syscall:clock_nanosleep","value":300000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]},{"id":"e-uncited","object":{"tid":7},"window":{"start_us":500000,"end_us":501000},"metric":"syscall:clock_nanosleep","value":1000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]}],"data_quality":[{"scope":"sched","status":"ok","lost_events":0,"map_full":0,"missing_pair":0,"reasons":[]},{"scope":"block","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"syscall","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"reclaim","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"futex","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]}],"stack_samples":[{"time_us":500500,"reason":"syscall","kernel_id":1,"user_id":-1}],"stack_frames":{"1":[12345]}}`
+	if err := os.WriteFile(r3Path, []byte(r3Line+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r3Cases, err := LoadFiles([]string{r3Path}, false, "", nil, false)
+	if err != nil {
+		t.Fatalf("LoadFiles r3: %v", err)
+	}
+	vr3 := buildVerdict(r3Cases[0])
+	if vr3.CauseStackCoverage.ValidCauseSamples != 0 || vr3.CauseStackCoverage.TotalCauseIntervals != 1 || vr3.CauseStackCoverage.CoveredIntervals != 0 {
+		t.Fatalf("R3-P2 failed: uncited interval inflated coverage: %+v", vr3.CauseStackCoverage)
+	}
+}

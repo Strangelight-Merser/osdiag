@@ -263,6 +263,7 @@
       <div>
         <div id="timelineMeta" class="muted" style="margin-bottom:6px">请选择左侧条目</div>
         <div class="timeline" id="timeline"></div>
+        <div id="contextCounters" class="muted" style="margin:8px 0"></div>
         <div class="ev-scroll">
           <table>
             <thead>
@@ -373,6 +374,7 @@ function roleForMetric(m) {
   if (m === 'futex_wait_sleep') return 'futex_sleep';
   if (m === 'direct_reclaim') return 'reclaim';
   if (m === 'cgroup_throttled') return 'cgroup_throttled';
+  if (m === 'cpu_irq_steal_us' || m === 'cpu_irq_steal_exposure') return 'irq_steal';
   if (m && m.startsWith('syscall:')) return 'syscall';
   return 'other';
 }
@@ -529,10 +531,15 @@ function renderTimeline(req) {
     { name: '读内睡眠', color: 'var(--t-sleep)', segs: [] },
     { name: '块请求 I/O', color: 'var(--t-block)', segs: [] },
     { name: '系统调用 syscall', color: 'var(--t-syscall)', segs: [] },
-    { name: '锁 / 回收 / 配额', color: 'var(--t-futex)', segs: [] }
+    { name: '锁 / 内存回收', color: 'var(--t-futex)', segs: [] }
   ];
 
+  const cumulativeCounters = [];
   req.evidence.forEach(e => {
+    if (e.metric === 'cgroup_throttled' || e.metric === 'cpu_irq_steal_us' || e.metric === 'cpu_irq_steal_exposure') {
+      cumulativeCounters.push(e);
+      return;
+    }
     const item = { start_us: e.window.start_us, end_us: e.window.end_us, label: `${e.id}: ${e.metric} (${e.value}µs)` };
     if (e.metric === 'runnable_wakeup' || e.metric === 'runnable_preempt') lanes[1].segs.push(item);
     else if (e.metric === 'cpu_run') lanes[2].segs.push(item);
@@ -540,7 +547,7 @@ function renderTimeline(req) {
     else if (e.metric === 'pread_sleep') lanes[4].segs.push(item);
     else if (e.metric === 'block_sync_issue_complete' || e.metric === 'unlinked_io') lanes[5].segs.push(item);
     else if (e.metric.startsWith('syscall:')) lanes[6].segs.push(item);
-    else if (e.metric === 'futex_wait_sleep' || e.metric === 'direct_reclaim' || e.metric === 'cgroup_throttled') lanes[7].segs.push(item);
+    else if (e.metric === 'futex_wait_sleep' || e.metric === 'direct_reclaim') lanes[7].segs.push(item);
   });
 
   const tl = document.getElementById('timeline');
@@ -563,6 +570,22 @@ function renderTimeline(req) {
     laneEl.appendChild(track);
     tl.appendChild(laneEl);
   });
+
+  const cc = document.getElementById('contextCounters');
+  if (cc) {
+    clear(cc);
+    if (cumulativeCounters.length > 0) {
+      cc.appendChild(el('div', null, '窗口累计混淆计数（仅反映观察窗累计增量，无精确起止时刻，不绘作持续区间条）：'));
+      cumulativeCounters.forEach(e => {
+        const unit = e.unit || 'us';
+        const card = el('div', 'badge',
+          `${e.id}: ${e.metric} = ${Number(e.value).toLocaleString('en-US')} ${unit} · 对象 ${fmtObj(e.object)} · 观察范围 [${e.window.start_us}, ${e.window.end_us}) µs`
+        );
+        card.style.margin = '4px 6px 0 0';
+        cc.appendChild(card);
+      });
+    }
+  }
 
   const tbody = document.getElementById('evTableBody');
   clear(tbody);
@@ -676,25 +699,42 @@ function computeEvidenceScore(v, algoMatchesTruth) {
   }
   const roles = v.required_roles || [];
   if (roles.length === 0) return { score: 50, detail: '正常样本无需额外故障证据（50/50）' };
+  if (roles.includes('manual_review')) {
+    return { score: null, detail: '该拒判原因无单一自动证据评分标准，已暂停自动证据分，请结合时间线与报告人工复核' };
+  }
   if (roles.includes('degraded_quality')) {
     const degraded = new Set(v.degraded_scopes || []);
     if (degraded.size === 0) {
-      const hasEv = state.pickedEvidence.size > 0;
-      return { score: hasEv ? 50 : 0, detail: hasEv ? '已引用拒判相关样本证据（50/50）' : '拒判题请勾选对应证据或受损质量域（0/50）' };
+      return { score: null, detail: '未找到可自动校验的受损关键质量域，已暂停自动证据评分，请人工复核' };
     }
     let hit = 0, wrong = 0;
     state.pickedQuality.forEach(sc => { if (degraded.has(sc)) hit++; else wrong++; });
     if (hit > 0 && wrong === 0) {
-      return { score: 50, detail: `命中受损质量域（${Array.from(degraded).join(', ')}）→ 50/50` };
+      return { score: 50, detail: `命中导致拒判的关键受损质量域（${Array.from(degraded).join(', ')}）→ 50/50` };
     }
-    return { score: 0, detail: `需勾选实际受损的质量域（${Array.from(degraded).join(', ')}），勾选健康域不得分 → 0/50` };
+    return { score: 0, detail: `需勾选导致拒判的关键受损质量域（${Array.from(degraded).join(', ')}），勾选健康或无关域不得分 → 0/50` };
   }
   if (roles.includes('multiple_causes')) {
     const evSet = new Set(v.evidence_ids || []);
     const pickedRoles = new Set();
-    state.pickedEvidence.forEach((metric, id) => { if (evSet.has(id)) pickedRoles.add(roleForMetric(metric)); });
-    const ok = pickedRoles.size >= 2;
-    return { score: ok ? 50 : 0, detail: ok ? `已勾选 ${pickedRoles.size} 类独立冲突原因证据 → 50/50` : '多因拒判需至少勾选 2 类不同原因证据 → 0/50' };
+    let invalidPicks = 0;
+    state.pickedEvidence.forEach((metric, id) => {
+      if (evSet.has(id)) pickedRoles.add(roleForMetric(metric));
+      else invalidPicks++;
+    });
+    const completeChains = new Set();
+    if (pickedRoles.has('runnable') && pickedRoles.has('cpu_run')) completeChains.add('cpu');
+    if (pickedRoles.has('pread_or_sleep') && pickedRoles.has('block_io')) completeChains.add('io');
+    if (pickedRoles.has('futex_sleep')) completeChains.add('futex');
+    if (pickedRoles.has('syscall')) completeChains.add('syscall');
+    if (pickedRoles.has('reclaim')) completeChains.add('reclaim');
+    const ok = completeChains.size >= 2 && invalidPicks === 0;
+    return {
+      score: ok ? 50 : 0,
+      detail: ok
+        ? `已勾选 ${completeChains.size} 条完整独立冲突原因链（${Array.from(completeChains).join(' + ')}）→ 50/50`
+        : `多因拒判需至少勾选 2 条完整独立原因链（当前仅满足 ${completeChains.size} 条：${Array.from(completeChains).join(', ') || '无'}）→ 0/50`
+    };
   }
   const evSet = new Set(v.evidence_ids || []);
   const matchedRoles = new Set();
@@ -759,7 +799,7 @@ function renderVerdict(v, guess) {
   box.appendChild(head);
   const cov = v.cause_stack_coverage;
   const covStr = (cov && cov.total_samples > 0 && cov.matched_reason)
-    ? ` · 有效原因栈覆盖（reason=${cov.matched_reason}，非空且落入原因区间）：${cov.valid_cause_samples}/${cov.total_samples}`
+    ? ` · 有效原因栈覆盖（reason=${cov.matched_reason}，非空且落入引用原因区间）：${cov.valid_cause_samples}/${cov.total_samples} 样本（覆盖 ${cov.covered_intervals}/${cov.total_cause_intervals} 个引用原因区间）`
     : '';
   box.appendChild(el('div', 'muted', `锁定证据数：${(v.evidence_ids || []).length} 条${covStr}`));
 
