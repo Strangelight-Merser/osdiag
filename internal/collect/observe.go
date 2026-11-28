@@ -85,7 +85,7 @@ func read(p *Probe) (snapshot, error) {
 	s := snapshot{threads: make(map[uint32]schedThreadCount)}
 	var err error
 	if p.procTarget != 0 && p.faultPath == "" {
-		s.context = readCPUContext(p.procTarget)
+		s.context = p.readCPUContext()
 	}
 	s.total, s.q, err = p.totals()
 	if err != nil {

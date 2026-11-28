@@ -1,0 +1,226 @@
+{
+  "kernel": "6.12.76-linuxkit aarch64",
+  "windows": [
+    {
+      "window": {
+        "start_us": 88104,
+        "end_us": 1098583
+      },
+      "status": "attributed",
+      "cause": "slow_syscall",
+      "reasons": [],
+      "errors": {}
+    },
+    {
+      "window": {
+        "start_us": 1098583,
+        "end_us": 2088934
+      },
+      "status": "attributed",
+      "cause": "slow_syscall",
+      "reasons": [],
+      "errors": {}
+    },
+    {
+      "window": {
+        "start_us": 2088934,
+        "end_us": 3098320
+      },
+      "status": "insufficient_evidence",
+      "cause": null,
+      "reasons": [
+        "lost_events"
+      ],
+      "errors": {
+        "sched": {
+          "lost_events": 959365
+        }
+      }
+    },
+    {
+      "window": {
+        "start_us": 3098320,
+        "end_us": 4098349
+      },
+      "status": "insufficient_evidence",
+      "cause": null,
+      "reasons": [
+        "lost_events"
+      ],
+      "errors": {
+        "sched": {
+          "lost_events": 947842
+        },
+        "stack": {
+          "lost_events": 5
+        },
+        "collector": {
+          "lost_events": 26531
+        }
+      }
+    },
+    {
+      "window": {
+        "start_us": 4098349,
+        "end_us": 5097321
+      },
+      "status": "insufficient_evidence",
+      "cause": null,
+      "reasons": [
+        "lost_events"
+      ],
+      "errors": {
+        "sched": {
+          "lost_events": 982496
+        },
+        "stack": {
+          "lost_events": 4
+        },
+        "collector": {
+          "lost_events": 3503
+        }
+      }
+    },
+    {
+      "window": {
+        "start_us": 5097321,
+        "end_us": 6092725
+      },
+      "status": "insufficient_evidence",
+      "cause": null,
+      "reasons": [
+        "lost_events"
+      ],
+      "errors": {
+        "sched": {
+          "lost_events": 33383
+        },
+        "syscall": {
+          "lost_events": 10
+        },
+        "stack": {
+          "lost_events": 2
+        },
+        "collector": {
+          "lost_events": 2611
+        }
+      }
+    },
+    {
+      "window": {
+        "start_us": 6092725,
+        "end_us": 7098532
+      },
+      "status": "attributed",
+      "cause": "slow_syscall",
+      "reasons": [],
+      "errors": {}
+    },
+    {
+      "window": {
+        "start_us": 7098532,
+        "end_us": 8090987
+      },
+      "status": "attributed",
+      "cause": "slow_syscall",
+      "reasons": [],
+      "errors": {}
+    },
+    {
+      "window": {
+        "start_us": 8090987,
+        "end_us": 9094190
+      },
+      "status": "attributed",
+      "cause": "slow_syscall",
+      "reasons": [],
+      "errors": {}
+    }
+  ],
+  "bpf_before": [
+    {
+      "prog": [
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+        9,
+        2520
+      ]
+    },
+    {
+      "map": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ]
+    },
+    {
+      "link": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    }
+  ],
+  "bpf_after": [
+    {
+      "prog": [
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+        9,
+        2520
+      ]
+    },
+    {
+      "map": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ]
+    },
+    {
+      "link": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    }
+  ]
+}

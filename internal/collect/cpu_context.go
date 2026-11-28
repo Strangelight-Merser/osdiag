@@ -18,9 +18,11 @@ type groupCPU struct {
 
 type cpuTicks struct{ total, interrupt, steal uint64 }
 type cpuContext struct {
-	hiddenAncestors bool
-	groups          []groupCPU // target first, followed by each visible ancestor
-	cores           map[uint32]cpuTicks
+	originUS            int64
+	groupRead, coreRead diagnose.Span // absolute CLOCK_MONOTONIC microseconds
+	hiddenAncestors     bool
+	groups              []groupCPU // target first, followed by each visible ancestor
+	cores               map[uint32]cpuTicks
 }
 
 // The membership paths and mount root are relative to the observer's cgroup
@@ -160,16 +162,31 @@ func coreCounters() map[uint32]cpuTicks {
 	return out
 }
 
-func readCPUContext(task uint32) cpuContext {
-	if task == 0 {
+func (p *Probe) readCPUContext() cpuContext {
+	if p.procTarget == 0 {
 		return cpuContext{}
 	}
-	groups, err := groupCounters(task)
-	return cpuContext{groups: groups, hiddenAncestors: err != nil && len(groups) > 0, cores: coreCounters()}
+	c := cpuContext{originUS: p.OriginUS}
+	c.groupRead.StartUS = MonoUS()
+	groups, err := groupCounters(p.procTarget)
+	c.groupRead.EndUS = MonoUS()
+	c.groups, c.hiddenAncestors = groups, err != nil && len(groups) > 0
+	c.coreRead.StartUS = MonoUS()
+	c.cores = coreCounters()
+	c.coreRead.EndUS = MonoUS()
+	return c
+}
+
+// A recording can adopt its baseline clock origin after probe attachment.
+func counterReads(old, cur diagnose.Span, origin int64) *diagnose.CounterReads {
+	relative := func(read diagnose.Span) diagnose.Span {
+		return diagnose.Span{StartUS: read.StartUS - origin, EndUS: read.EndUS - origin}
+	}
+	return &diagnose.CounterReads{Previous: relative(old), Current: relative(cur)}
 }
 
 func appendCPUContext(f *diagnose.Facts, old, cur cpuContext) {
-	q := diagnose.Quality{Scope: "cgroup", Status: "ok", Reasons: []string{}}
+	q := diagnose.Quality{CounterReads: counterReads(old.groupRead, cur.groupRead, cur.originUS), Scope: "cgroup", Status: "ok", Reasons: []string{}}
 	if len(old.groups) == 0 || len(cur.groups) != len(old.groups) {
 		q.Status, q.Reasons = "unavailable", []string{"cgroup_hierarchy_unverified"}
 	} else {
@@ -226,7 +243,7 @@ func appendCPUContext(f *diagnose.Facts, old, cur cpuContext) {
 		}
 	}
 	if len(seen) > 0 {
-		q := diagnose.Quality{Scope: "cpu_accounting", Status: "ok", Reasons: []string{}}
+		q := diagnose.Quality{CounterReads: counterReads(old.coreRead, cur.coreRead, cur.originUS), Scope: "cpu_accounting", Status: "ok", Reasons: []string{}}
 		if unavailable {
 			q.Status, q.Reasons = "unavailable", []string{"cpu_ticks_unavailable"}
 		}

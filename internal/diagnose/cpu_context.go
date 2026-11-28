@@ -92,6 +92,35 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 	if quota > 0 && len(irq) > 0 && canOverturn(support, required, quota, irq) {
 		return reject("cgroup_quota_confounded", append(quotaIDs, irqIDs...)...)
 	}
+	// A difference bounds the interval between the end of the previous read
+	// and the start of the current read. Charge both uncovered edges in full.
+	var quotaGap, irqGap int64
+	for _, q := range r.DataQuality {
+		if q.CounterReads == nil {
+			if r.Origin == "kernel_run" && (q.Scope == "cpu_accounting" || q.Scope == "cgroup") {
+				return reject(q.Scope + "_unverified")
+			}
+			continue
+		}
+		gap := q.CounterReads.uncovered(r.Window)
+		switch q.Scope {
+		case "cgroup":
+			quotaGap = gap
+		case "cpu_accounting":
+			irqGap = gap
+		}
+	}
+	if irqGap > 0 {
+		for core := range cores {
+			irq[core] = addBudget(irq[core], irqGap)
+		}
+		if canOverturn(support, required, quota, irq) {
+			return reject("cpu_accounting_unverified", append(quotaIDs, irqIDs...)...)
+		}
+	}
+	if quotaGap > 0 && canOverturn(support, required, addBudget(quota, quotaGap), irq) {
+		return reject("cgroup_unverified", append(quotaIDs, irqIDs...)...)
+	}
 	for _, q := range r.DataQuality {
 		if (q.Scope == "cgroup" || q.Scope == "cpu_accounting") && q.Status != "ok" {
 			return reject(q.Scope + "_unverified")

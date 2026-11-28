@@ -45,7 +45,22 @@ type CgroupCPU struct {
 	ThrottledUS uint64 `json:"throttled_usec"`
 }
 
+// Each cumulative snapshot was taken at an unknown instant inside its read bracket.
+type CounterReads struct {
+	Previous Span `json:"previous"`
+	Current  Span `json:"current"`
+}
+
+func (b CounterReads) uncovered(w Span) int64 {
+	if b.Previous.StartUS > b.Previous.EndUS || b.Previous.EndUS > b.Current.StartUS || b.Current.StartUS > b.Current.EndUS {
+		return w.duration()
+	}
+	covered := w.intersect(Span{b.Previous.EndUS, b.Current.StartUS})
+	return w.duration() - max(int64(0), covered.duration())
+}
+
 type Quality struct {
+	CounterReads     *CounterReads  `json:"counter_reads,omitempty"`
 	LateEvents       *uint64        `json:"late_events,omitempty"`
 	Cgroups          []CgroupCPU    `json:"cgroups,omitempty"`
 	KernelStackErrno map[int]uint64 `json:"kernel_stack_errno,omitempty"`

@@ -15,17 +15,20 @@ case $(uname -m) in aarch64) arch=arm64;; x86_64) arch=amd64;; *) exit 1;; esac
 bin=dist/osdiag-linux-$arch
 make "$bin"
 redis-server --version | grep -E 'v=7\.2\.'
-out=$(mktemp -d)
+mkdir -p build
+out=$(mktemp -d build/redis-intervention.XXXXXX)
+echo "Run directory: $out"
 cg=$(mktemp -d /sys/fs/cgroup/osdiag-redis.XXXXXX)
 ids(){ for kind in prog map link; do bpftool -j "$kind" show | jq -c '[.[].id]|sort'; done; }
 stop(){ if [[ -n $1 ]]; then kill "$1" 2>/dev/null || true; wait "$1" || true; fi; }
 target= peer= client= observer=
 cleanup(){
+    local rc=$?
     stop "$observer"; stop "$client"; stop "$peer"; stop "$target"
     for dir in "$cg/limited/worker" "$cg/limited" "$cg/peer" "$cg"; do
         if [[ -d $dir ]]; then rmdir "$dir"; fi
     done
-    rm -rf "$out"
+    printf '%s\n' "$rc" > "$out/exit-status"
 }
 trap cleanup EXIT
 before=$(ids)
@@ -41,14 +44,14 @@ taskset -c "$cpu" bash -c 'echo $$ > "$1/cgroup.procs"; exec redis-server --bind
 target=$!
 for ((i=0;i<100;i++)); do grep -q 'Ready to accept connections' "$out/redis.log" && break; sleep .05; done
 grep -q 'Ready to accept connections' "$out/redis.log" || { cat "$out/redis.log"; exit 1; }
-for stage in S1 S2 S3 S4 S5 S6; do
+for stage in S1 S2 S3 S4 S5 S6 B4 B5; do
     case $stage in
         S2) taskset -c "$cpu" bash -c 'echo $$ > "$1/cgroup.procs"; while :; do :; done' _ "$cg/peer" &
             peer=$! ;;
         S3|S6) taskset -pc "$other" "$peer" >/dev/null ;;
-        S4) taskset -pc "$cpu" "$peer" >/dev/null ;;
+        S4|B4) taskset -pc "$cpu" "$peer" >/dev/null ;;
     esac
-    case $stage in S4|S6) quota='15000 100000';; *) quota='max 100000';; esac
+    case $stage in B4) quota='25000 100000';; S4|S6) quota='15000 100000';; *) quota='max 100000';; esac
     echo "$quota" > "$cg/limited/cpu.max"
     [[ $(cat "$cg/limited/worker/cpu.max") == 'max 100000' ]]
     taskset -c "$client_cpu" python3 scripts/redis_client.py > "$out/client" &
@@ -61,14 +64,37 @@ for stage in S1 S2 S3 S4 S5 S6; do
     kill -USR1 "$client"
     wait "$observer"; observer=
     kill -TERM "$client"; wait "$client"; client=
-    tail -1 "$out/client" > "$out/$stage.metrics"
+    tail -1 "$out/client" | jq -c --arg stage "S${stage:1}" --arg quota "$(cat "$cg/limited/cpu.max")" \
+        --argjson target "$target" --argjson peer "$(taskset -pc "${peer:-$target}" | awk '{print $NF}')" \
+        '. + {stage:$stage, parent_cpu_max:$quota, redis_tid:$target, peer_cpu:(if $stage=="S1" then null else $peer end)}' > "$out/$stage.metrics"
     cmp "$out/live" "$out/$stage"
-    cat "$out/$stage" >> "$out/all"
-    echo "$stage $(cat "$out/$stage.metrics")"
+    case $stage in B*) cat "$out/$stage" >> "$out/boundary";; *) cat "$out/$stage" >> "$out/all";; esac
+    jq -c 'del(.histogram_us)' "$out/$stage.metrics"
     jq -sc '.[1:]|map([.status,.suspected_cause,.reasons])' "$out/$stage"
 done
 "$bin" replay --format jsonl "$out/all" > "$out/replay"
 cmp "$out/all" "$out/replay"
+"$bin" replay --format jsonl "$out/boundary" > "$out/replay"
+cmp "$out/boundary" "$out/replay"
+for group in S B; do
+    jq -s '.' "$out"/"$group"?.metrics > "$out/$group.json"
+    python3 - "$out/$group.json" <<'PYMETRICS'
+import json, math, sys
+for phase in json.load(open(sys.argv[1])):
+    hist = phase["histogram_us"]
+    n = sum(count for _, count in hist)
+    assert n == phase["requests"] and n > 0
+    duration = (phase["end_monotonic_ns"] - phase["start_monotonic_ns"]) / 1e9
+    assert round(n / duration, 1) == phase["req_s"]
+    for p in (50, 95, 99):
+        rank = math.ceil(n * p / 100)
+        for us, count in hist:
+            rank -= count
+            if rank <= 0:
+                assert us == phase[f"p{p}"]
+                break
+PYMETRICS
+done
 for ((i=0;i<40;i++)); do [[ $(ids) == "$before" ]] && break; sleep .05; done
 after=$(ids)
 if [[ $after != "$before" ]]; then
@@ -93,5 +119,11 @@ for stage in S1 S2 S3 S4 S5 S6; do
 done
 jq -se '.[0].p99 as $base | .[1].p99 >= 1.5*$base and .[2].p99 <= 1.5*$base and
     .[2].p99 < .[1].p99 and .[3].p99 >= 1.5*$base and .[5].p99 >= 1.5*$base' "$out"/S?.metrics >/dev/null
+jq -se 'length==4 and any(.[1:][]; .suspected_cause=="cpu_contention") and all(.[1:][]; .origin=="kernel_run" and (.suspected_cause=="cpu_contention" or .reasons==["cgroup_quota_confounded"]) and any(.data_quality[]; .scope=="cgroup" and any(.cgroups[]; .cpu_max=="25000 100000" and .throttled_usec>0)))' "$out/B4" >/dev/null
+jq -se 'length==4 and all(.[1:][]; .suspected_cause=="cpu_contention")' "$out/B5" >/dev/null
+jq -e '.[0].p99 > 1.5*.[1].p99' "$out/B.json" >/dev/null
+cp "$out/B.json" testdata/recordings/redis_quota25_client_metrics.json
+cp "$out/boundary" testdata/recordings/redis_quota25_boundary.jsonl
+cp "$out/S.json" testdata/recordings/redis_client_metrics.json
 cp "$out/all" testdata/recordings/redis_intervention.jsonl
-echo 'PASS: 18 formal windows, 24 byte-identical live/saved/replayed reports, BPF IDs restored'
+echo 'PASS: six-stage trial and 25% boundary, 32 live/saved/replayed reports, client histograms verified, BPF IDs restored'
