@@ -371,9 +371,13 @@ func isCoreQualityScope(scope string) bool {
 }
 
 // degradedScopes returns only decision-relevant degraded quality scopes for a rejection.
-// Optional scopes such as "stack" never trigger Decide() rejections, and "cgroup"/"cpu_accounting"
-// are only decision-relevant for cgroup_unverified / cpu_accounting_unverified.
+// It prefers the authoritative r.RejectionScopes emitted directly by diagnose.Decide().
 func degradedScopes(r diagnose.Report) []string {
+	if len(r.RejectionScopes) > 0 {
+		out := make([]string, len(r.RejectionScopes))
+		copy(out, r.RejectionScopes)
+		return out
+	}
 	reasonSet := make(map[string]bool, len(r.Reasons))
 	for _, rs := range r.Reasons {
 		reasonSet[rs] = true

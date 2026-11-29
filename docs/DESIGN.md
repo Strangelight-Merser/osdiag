@@ -143,7 +143,9 @@
 - **高压退化与恢复（`make test-stress`）**：在同一采集器实例上先施加高频调度压力，第 3–6 窗真实记录 `lost_events` 并诚实拒判；停止压力后第 7–9 窗平滑恢复 `slow_syscall` 归因，全部 9 窗回放逐字节一致、退出后 BPF 零残留（详见 [stress-recovery.md](stress-recovery.md)）。
 
 ### 5.7 原生 openEuler 24.03 LTS（Linux 6.6）双架构实机验收与边界说明
-- **双架构原生 6.6 验收已闭环**（详见 [openeuler66-verification.md](openeuler66-verification.md) 与原始证据包 `testdata/evaluation/openeuler66-{arm64,amd64}-evidence.tar.gz`）：预编译静态二进制 `dist/osdiag-linux-arm64` 与 `dist/osdiag-linux-amd64` 均在**无 Go、无 Clang** 的原生 `openEuler 24.03 (LTS)`（内核 `6.6.0-28.0.0.34.oe2403.aarch64` 与 `6.6.0-28.0.0.34.oe2403.x86_64`，原生 4.7/4.8 MiB BTF，统一 `cgroup2fs`）上 **6/6 全部通过**（`doctor` 14 探针实载/挂载/卸载、`smoke`、7 份归档逐字节 `replay`、`external_live`、`cgroup_quota` 无配额 3/3 `cpu_contention` vs 祖先配额 3/3 `cgroup_quota_confounded`、退出后 `osdiag` BPF 对象零残留）。
+- **双架构原生 6.6 五类事件链全闭环**（详见 [openeuler66-verification.md](openeuler66-verification.md) 与原始证据包 `testdata/evaluation/openeuler66-{arm64,amd64}-{evidence,chains}.tar.gz`）：预编译静态二进制 `dist/osdiag-linux-arm64` 与 `dist/osdiag-linux-amd64` 均在**无 Go、无 Clang** 的原生 `openEuler 24.03 (LTS)`（内核 `6.6.0-28.0.0.34.oe2403.aarch64` 与 `6.6.0-28.0.0.34.oe2403.x86_64`，原生 4.7/4.8 MiB BTF，统一 `cgroup2fs`）上全部通过：
+  * 基础 6 项：`doctor`（14 探针实载/挂载/卸载）、`smoke`、7 份归档逐字节 `replay`、`external_live`（`syscall.slow.v1`）、`cgroup_quota`（无配额 3/3 `cpu_contention` vs 祖先配额 3/3 `cgroup_quota_confounded`）、退出后 `osdiag` BPF 零残留；
+  * 三类补全事件链正负例（双架构均逐字节 `replay` 通过且含原始/过滤后 `bpftool` 快照）：`futex` 正例 3/3 `futex_wait` / EAGAIN 负例 0/3、`block_io` 正例 3/3 `block_io`（双层 loop 实配对 `pread64` + `block_sync_issue_complete`） / 热页缓存负例 0/3、`direct_reclaim` 真实捕获 memcg 回收事件（ARM64 1,625–1,852 条/窗、amd64 757–898 条/窗） / 无压负例 0 条。
 - **验证与功能边界**：性能开销 4 档基准与 Redis 吞吐实测在 HVF/LinuxKit 硬件虚拟化环境测得（软件仿真 x86_64 TCG 不用于性能压测）；可选 LLM 解释层仅作为只读锁定 `Report` JSON 的自然语言翻译器，严禁参与根因裁定。
 
 ---
@@ -202,6 +204,10 @@
 | `a354206` | 2026-11-28 | OpenAI GPT Pro + OpenAI Codex | `docs/AUDIT-GPT-PRO-R3.md`；归档 GPT Pro 第三轮独立复审（85/100，零 P0，识别 N1/N2/N3/R5） | 自动化抓取并双次核验逐字节稳定 | 原文归档用于 v4.1 闭环 |
 | `ef5b3ef` | 2026-11-28 | Antigravity (Gemini) | `internal/web` 彻底关闭 R5 三个盲测评分绕过、N3 累计计数卡片化、R3-P2 严格引用区间覆盖 | 已单测验证全部 3 项绕过与覆盖边界 | `go vet` 与 `go test -v ./internal/web/...` 全通 |
 | `1c16cb4` | 2026-11-28 | OpenAI Codex (GPT-6) | N1 累计计数真实采样区间与未覆盖缺口门控、N2 完整等待分布与短调用混因保留、Redis 直方图与 25% 边界归档、高压退化恢复实测 | 已复核核心 diff 与 8 项验收 | ARM64 LinuxKit 6.12.76 8 项全通，BPF 零残留 |
+| `82bc54e` | 2026-11-28 | Antigravity (Gemini) | 原生 openEuler 24.03 LTS（Linux 6.6）双架构零编译依赖验收脚本与 `arm64`/`x86_64` 证据包归档 | 已复核双架构指纹、14 探针与回放 | `6.6.0-28.0.0.34.oe2403` `aarch64` 与 `x86_64` 均 6/6 通过 |
+| `8e41ed9` | 2026-11-29 | OpenAI GPT Pro + OpenAI Codex | `docs/AUDIT-GPT-PRO-R4.md`；归档 GPT Pro 第四轮独立复审（**91/100**，零 P0） | 自动化双次稳定提取 | 原文归档用于 v4.3 冲 94+ 闭环 |
+| `a045539` | 2026-11-29 | Antigravity (Gemini) | `internal/web` 闭合 R5 联合配额+IRQ 与必需域评分、N3 切题卡片清空、P2-1 双 syscall 链、P2-3 文档数据同步 | 已单测验证全部 4 项 | `go vet` 与 `go test -v ./internal/web/...` 全通 |
+| `16f0bdb` | 2026-11-29 | OpenAI Codex (GPT-6) | 核心 `Report.RejectionScopes`、P2-2 `cpu_accounting` 缺域拒判、压力录制显式 `replay`+`cmp`+SHA-256 校验 | 已授权补齐 5 个合成单测质量域 | 全量 `go vet/test`、7 份归档与 9 窗压力录制逐字节一致、BPF 零残留 |
 
 *(注：向官方 GitLab 正式提交前，须由团队成员完成代码与文档逐项审阅，并在最终版本更新“人工复核”列及 x86_64 实测结果。)*
 

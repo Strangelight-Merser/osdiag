@@ -28,7 +28,17 @@
 | `cgroup_quota` | **PASS** | **PASS** | 同核竞争无配额 **3/3 `attributed / cpu_contention`**；施加祖先 `cpu.max=20000 100000` 后 **3/3 `insufficient_evidence / cgroup_quota_confounded`**；8 窗回放逐字节一致 |
 | `bpf_cleanup` | **PASS** | **PASS** | 退出前后 `bpftool prog/link/map` 过滤后精简快照确认无任何 `osdiag` 对象残留，且 `links`/`maps` 恢复基线（注：amd64 退出期间宿主原有 2 个 systemd program 自然卸载，无新增或 `osdiag` 残留） |
 
-## 三、openEuler 24.03 原生镜像实测注记
+## 三、五类事件链补全实测：`futex`、`block_io`、`direct_reclaim` 正负例（[verify_native_openeuler_chains.sh](../scripts/verify_native_openeuler_chains.sh)）
+
+为补全目标 6.6 内核上的五类完整事件链现场证据（无 Go、无 Clang，仅用静态 `osdiag` + Python3 stdlib），在同一双架构原生 openEuler 24.03 LTS（`cgroup2fs`）上补跑三类正负例，每份录制均通过 `osdiag replay --format jsonl` 逐字节核验，并同时保存**未过滤原始**与**过滤后精简**两份 `bpftool` 快照：
+
+| 事件链 | ARM64（`6.6.0-28.0.0.34.oe2403.aarch64`） | x86_64（`6.6.0-28.0.0.34.oe2403.x86_64`） | 原始证据包 |
+|---|---|---|---|
+| `futex` 正例 / EAGAIN 负例 | 正例 **3/3 `attributed / futex_wait`**（8 事件/窗）；负例 **0/3 误报**（0 事件） | 正例 **3/3 `attributed / futex_wait`**（8 事件/窗）；负例 **0/3 误报**（0 事件） | [openeuler66-arm64-chains.tar.gz](../testdata/evaluation/openeuler66-arm64-chains.tar.gz) |
+| `block_io` 正例 / 热页缓存负例 | 正例 **3/3 `attributed / block_io`**（`pread64`+`block_sync_issue_complete` 8/8、8/8、8/8）；热缓存负例 **0/3 误报**（0 块请求） | 正例 **3/3 `attributed / block_io`**（8/8、10/10、6/6）；热缓存负例 **0/3 误报**（0 块请求） | [openeuler66-amd64-chains.tar.gz](../testdata/evaluation/openeuler66-amd64-chains.tar.gz) |
+| `direct_reclaim` 正例 / 无压负例 | 正例真实捕获 **1,852 / 1,626 / 1,625** 条 `direct_reclaim`（单次快回收总占比低于 `window.v1` 20% 门槛，诚实返回 `insufficient_coverage`）；无压负例 **0 / 0 / 0** 条、**0/3 误报** | 正例真实捕获 **757 / 898 / 810** 条 `direct_reclaim`；无压负例 **0 / 0 / 0** 条、**0/3 误报** | 同上（含原始与过滤后 `bpftool` 快照，`osdiag` 零残留） |
+
+## 四、openEuler 24.03 原生镜像实测注记
 
 1. **cgroup 层级**：openEuler 24.03 LTS 官方默认虚拟机镜像默认以 hybrid（cgroup v1/v2 混合）模式启动；`doctor`、`smoke`、`replay` 与 `external_live` 在默认模式下即可运行，如需启用 cgroup v2 `cpu.max` 配额混淆门控与 `cgroup_quota` 验收，需在内核启动参数中添加 `systemd.unified_cgroup_hierarchy=1`（ARM64 可用 `grubby`，BIOS x86_64 需更新 `/etc/default/grub` 并执行 `grub2-mkconfig -o /boot/grub2/grub.cfg`）。
 2. **`bpftool 7.2` 瞬态对象**：在 Linux 6.6 上调用 `bpftool -j map show` 时，`bpftool` 自身会瞬态创建并释放 `pid_iter.*` 与 `libbpf_global` / `libbpf_det_bind` 探针 map；验收脚本已显式记录前后完整 JSON 快照供第三方复核，并验证退出后不存在任何 `osdiag` 残留对象。
