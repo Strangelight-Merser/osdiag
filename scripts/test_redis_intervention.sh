@@ -109,6 +109,9 @@ for stage in S1 S2 S3 S4 S5 S6; do
           .status=="attributed" and .rule_id=="cpu.same_core.v1" and .suspected_cause=="cpu_contention"
          elif $stage=="S4" then .status=="insufficient_evidence" and
           .suspected_cause==null and .rule_id==null and .reasons==["cgroup_quota_confounded"]
+         elif $stage=="S6" then .status=="insufficient_evidence" and
+          .suspected_cause==null and .rule_id==null and
+          (.reasons==["insufficient_coverage"] or (.rejection_scopes | length)>0)
          else .suspected_cause!="cpu_contention" end)
         and (if ($stage=="S4" or $stage=="S6") then
           any(.data_quality[]; .scope=="cgroup" and any(.cgroups[]; .cpu_max=="15000 100000" and .nr_throttled>0 and .throttled_usec>0))

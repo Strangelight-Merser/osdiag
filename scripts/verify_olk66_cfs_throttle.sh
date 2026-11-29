@@ -32,6 +32,21 @@ uname -a > "$out/uname.txt"
 cat /etc/os-release > "$out/os-release.txt"
 redis-server --version > "$out/redis-version.txt"
 
+digest() { sha256sum "$1" | cut -d' ' -f1; }
+release=$(uname -r)
+image_hash= config_hash=
+if [[ -r /boot/vmlinuz-$release ]]; then image_hash=$(digest "/boot/vmlinuz-$release"); fi
+if [[ -r /boot/config-$release ]]; then config_hash=$(digest "/boot/config-$release"); fi
+binary_hash=$(digest "$bin")
+patch_hash=$(digest kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)
+commit=${OSDIAG_GIT_COMMIT:-$(git rev-parse HEAD)}
+jq -n --arg binary "$binary_hash" --arg release "$release" --arg version "$(cat /proc/version)" \
+    --arg image "$image_hash" --arg config "$config_hash" --arg patch "$patch_hash" --arg commit "$commit" \
+    '{osdiag_bin_sha256:$binary, kernel_release:$release, kernel_proc_version:$version,
+      kernel_image_sha256:(if $image=="" then null else $image end),
+      kernel_config_sha256:(if $config=="" then null else $config end),
+      patch_sha256:$patch, baseline_source_tag:"6.6.0-28.0.0.34.oe2403", git_commit:$commit}' > "$out/manifest.json"
+
 # 1. Doctor + tracefs capability check
 "$bin" doctor > "$out/doctor.json"
 cfs_mode=$(jq -r '.cfs_throttle' "$out/doctor.json")
@@ -60,7 +75,7 @@ snap_bpf() {
         if [[ $kind == "prog" ]]; then
             jq -c '[.[] | select((.name // "") | test("^osdiag"))] | sort_by(.id)' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
         elif [[ $kind == "map" ]]; then
-            jq -c '[.[] | select((.name // "") | test("^(totals|by_tid|pending|history|events|reading|io_quality|w2_|stack_|mapping_|target_cgroups|cfs_open|cfs_quality|cfs_attach_ns)"))] | sort_by(.id)' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
+            jq -c '[.[] | select((.name // "") | test("^(totals|by_tid|pending|history|events|reading|io_quality|w2_|stack_|mapping_|target_cgroups|cfs_open|cfs_quality|cfs_attach_ns|cfs_target_tgid)"))] | sort_by(.id)' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
         else
             jq -c '[.[] | select(.prog_id != null)] | length' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
         fi
@@ -105,7 +120,7 @@ peer=$!
 
 # 5 stages:
 # A_pure_cpu           : max quota + same-core peer (pure CPU contention)
-# B_pure_quota25       : 25% ancestor quota + off-core peer (pure CFS throttle -> stock false slow_syscall vs patched exact cgroup_throttle)
+# B_pure_quota25       : 25% ancestor quota + off-core peer (pure CFS throttle -> stock insufficient coverage vs patched exact cgroup_throttle)
 # C_mixed_quota10_both : 10% ancestor quota + same-core peer (both >20% -> stock blind cpu_contention vs patched exact split!)
 # D_mixed_quota5_heavy : 5% ancestor quota + same-core peer (heavy quota + peer -> stock cgroup_quota_confounded vs patched exact split!)
 # E_relax_quota        : max quota + same-core peer (causal recovery -> 0 us throttle, cpu_contention)
@@ -122,7 +137,7 @@ for stage in A_pure_cpu B_pure_quota25 C_mixed_quota10_both D_mixed_quota5_heavy
     echo "$pweight" > "$cg/peer/cpu.weight"
     [[ $(cat "$cg/limited/worker/cpu.max") == "max 100000" ]]
 
-    taskset -c "$client_cpu" python3 scripts/redis_client.py > "$out/$stage.client" &
+    OSDIAG_REDIS_SECONDS=$((nwin - 1)) taskset -c "$client_cpu" python3 scripts/redis_client.py > "$out/$stage.client" &
     client=$!
     until [[ -s "$out/$stage.client" ]]; do kill -0 "$client"; sleep .01; done
 
@@ -132,7 +147,7 @@ for stage in A_pure_cpu B_pure_quota25 C_mixed_quota10_both D_mixed_quota5_heavy
     until [[ -s "$out/$stage.jsonl" ]]; do kill -0 "$observer"; sleep .01; done
     kill -USR1 "$client"
     wait "$observer"; observer=
-    kill -TERM "$client"; wait "$client" 2>/dev/null || true; client=
+    kill -TERM "$client"; wait "$client"; client=
 
     cmp "$out/$stage.live.jsonl" "$out/$stage.jsonl"
     "$bin" replay --format jsonl "$out/$stage.jsonl" > "$out/$stage.replay.jsonl"
@@ -172,13 +187,21 @@ jq -se '.[1:] | all(.[]; .status=="attributed" and .suspected_cause=="cpu_conten
 jq -se '.[1:] | all(.[]; .status=="attributed" and .suspected_cause=="cpu_contention" and .rule_id=="cpu.same_core.v1")' "$out/E_relax_quota.jsonl" >/dev/null
 
 if [[ $mode == "patched" ]]; then
-    # B_pure_quota25: all cfs_throttle quality ok, and >=2 quality-ok scored windows attributed to cgroup_throttle (zero false slow_syscall!)
-    jq -se '.[1:] | all(.[]; any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok" and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0)) and ([.[1:][] | select(.status=="attributed" and .suspected_cause=="cgroup_throttle" and .rule_id=="cpu.cfs_throttle.v1")] | length >= 2) and ([.[1:][] | select(.suspected_cause=="slow_syscall")] | length == 0)' "$out/B_pure_quota25.jsonl" >/dev/null
-    # C_mixed_quota10_both and D_mixed_quota5_heavy: exact cfs_throttle spans observed (>150ms), quality ok, ZERO cgroup_quota_confounded!
+    jq -se '.[1:] | length==4 and all(.[]; .status=="attributed" and .suspected_cause=="cgroup_throttle"
+        and .rule_id=="cpu.cfs_throttle.v1" and any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok"
+        and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0))' "$out/B_pure_quota25.jsonl" >/dev/null
     for st in C_mixed_quota10_both D_mixed_quota5_heavy; do
-        jq -se '.[1:] | all(.[]; any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok" and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0) and any(.window_durations[]; .rule_id=="cpu.cfs_throttle.v1" and .duration_us > 150000) and ((.reasons // []) | index("cgroup_quota_confounded") == null))' "$out/$st.jsonl" >/dev/null
+        jq -L scripts -se 'include "quality"; .[1:] | length==3 and all(.[];
+            quality_ok(["cfs_throttle","cgroup","cpu_accounting"]) and .status=="insufficient_evidence"
+            and .reasons==["multiple_supported_causes"] and .suspected_cause==null and .rule_id==null
+            and (([10000, ((.window.end_us-.window.start_us)/5 | ceil)] | max) as $minimum
+            | .window_durations as $durations | all("cpu.cfs_throttle.v1","cpu.same_core.v1";
+                . as $rule | any($durations[]; .rule_id==$rule and (.duration_us|type)=="number" and .duration_us >= $minimum))))' "$out/$st.jsonl" >/dev/null
     done
 else
+    jq -se '.[1:] | length==4 and all(.[]; .status=="insufficient_evidence" and .reasons==["insufficient_coverage"]
+        and .suspected_cause==null and .rule_id==null and
+        ([.window_durations[]? | select(.rule_id=="syscall.slow.v1") | .duration_us] | add // 0) < 5000)' "$out/B_pure_quota25.jsonl" >/dev/null
     # Stock kernel MUST emit NO cfs_throttle scope at all
     jq -se 'all(.[]; ([.data_quality[] | select(.scope=="cfs_throttle")] | length) == 0)' "$out/all.jsonl" >/dev/null
 fi

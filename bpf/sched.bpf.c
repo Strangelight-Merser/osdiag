@@ -30,7 +30,7 @@ struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 22); } eve
 /* OLK-6.6 CFS bandwidth events carry the runqueue CPU, which can differ
  * from the CPU executing a remote unthrottle. The rq lock serializes pairs. */
 struct cfs_key { __u64 cgroup_id; __u32 cpu, pad; };
-struct cfs_counts { __u64 lost_events, map_full, missing_pair; };
+struct cfs_counts { __u64 lost_events, map_full, missing_pair, migrations; };
 struct cfs_event {
     __u64 start_ns, end_ns, cgroup_id;
     __u32 cpu, nr_queued;
@@ -47,6 +47,24 @@ struct {
 } cfs_open SEC(".maps");
 TABLE(cfs_quality, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct cfs_counts);
 TABLE(cfs_attach_ns, BPF_MAP_TYPE_ARRAY, 1, __u64);
+
+TABLE(cfs_target_tgid, BPF_MAP_TYPE_ARRAY, 1, __u32);
+
+SEC("raw_tp/cgroup_attach_task")
+int osdiag_cgroup_attach(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *task = (void *)ctx->args[2];
+    __u32 zero = 0, pid, tgid;
+    __u32 *group = bpf_map_lookup_elem(&cfs_target_tgid, &zero);
+    if (bpf_core_read(&pid, sizeof(pid), &task->pid) ||
+        bpf_core_read(&tgid, sizeof(tgid), &task->tgid) ||
+        (target_tid && pid == target_tid) ||
+        (ctx->args[3] && group && *group && tgid == *group)) {
+        struct cfs_counts *c = bpf_map_lookup_elem(&cfs_quality, &zero);
+        if (c) c->migrations++;
+    }
+    return 0;
+}
 
 SEC("raw_tp/sched_cfs_throttle")
 int osdiag_cfs_throttle(struct bpf_raw_tracepoint_args *ctx)

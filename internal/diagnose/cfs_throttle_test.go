@@ -172,6 +172,7 @@ func TestCFSRejectsStaleThrottleMembership(t *testing.T) {
 	for i := range f.DataQuality {
 		if q := &f.DataQuality[i]; q.Scope == "cgroup" {
 			q.Status = "unavailable"
+			q.Reasons = []string{"cgroup_membership_changed"}
 			check(t, f, "insufficient_evidence", "cgroup_unverified")
 			f.DataQuality = slices.Delete(f.DataQuality, i, i+1)
 			check(t, f, "insufficient_evidence", "cgroup_unverified")
@@ -222,5 +223,18 @@ func TestCFSThrottleAcrossAdjacentWindows(t *testing.T) {
 	}
 	if totalThrottle != full.duration() {
 		t.Fatalf("charged %d µs across the boundary, want %d", totalThrottle, full.duration())
+	}
+}
+
+func TestUnexplainedRunnableExcludedFromSyscall(t *testing.T) {
+	f := windowCompetition(1000)
+	record(&f, SyscallPrefix+"poll", f.Victim, Span{0, 300325}, "fixture:syscall")
+	r := check(t, f, "insufficient_evidence", "insufficient_coverage")
+	want := []WindowDuration{
+		{RuleID: cpu.id, DurationUS: 1000, Share: 0.001},
+		{RuleID: "syscall.slow.v1", Syscall: "poll", DurationUS: 325, Share: 0.000325},
+	}
+	if !slices.Equal(r.WindowDurations, want) || r.Evidence[len(r.Evidence)-1].Value != 300325 {
+		t.Fatal(r.WindowDurations, r.Evidence)
 	}
 }

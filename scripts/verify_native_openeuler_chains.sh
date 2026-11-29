@@ -95,7 +95,7 @@ while True:
     [[ $(sha256sum < "$out/futex-pos.jsonl") == "$(sha256sum < "$out/futex-pos.replay")" ]]
     rm -f "$out/futex-pos.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)])" "$out/futex-pos.jsonl"
-    jq -se "length==4 and all(.[1:][]; .status==\"attributed\" and .suspected_cause==\"futex_wait\" and ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)>0)" "$out/futex-pos.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([]) and .status==\"attributed\" and .suspected_cause==\"futex_wait\" and ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)>0)" "$out/futex-pos.jsonl" >/dev/null
 
     # Negative: FUTEX_WAIT_PRIVATE with mismatched expected value (0 != 1 -> immediate EAGAIN, zero sleep)
     taskset -c 2 python3 -c "
@@ -116,7 +116,7 @@ while True:
     [[ $(sha256sum < "$out/futex-neg.jsonl") == "$(sha256sum < "$out/futex-neg.replay")" ]]
     rm -f "$out/futex-neg.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)])" "$out/futex-neg.jsonl"
-    jq -se "length==4 and all(.[1:][]; .suspected_cause!=\"futex_wait\" and ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)==0 and all(.data_quality[]; select(.scope!=\"stack\") | .status==\"ok\" and (.lost_events//0)==0 and (.map_full//0)==0 and (.missing_pair//0)==0 and (.late_events//0)==0))" "$out/futex-neg.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([]) and .suspected_cause!=\"futex_wait\" and ([.evidence[]|select(.metric==\"futex_wait_sleep\")]|length)==0)" "$out/futex-neg.jsonl" >/dev/null
     echo "PASS futex_pos_neg: 3/3 futex_wait positive, 0/3 false positive on EAGAIN negative, replay byte-identical"
 '
 
@@ -172,7 +172,7 @@ while True:
     [[ $(sha256sum < "$out/io-pos.jsonl") == "$(sha256sum < "$out/io-pos.replay")" ]]
     rm -f "$out/io-pos.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"pread64\")]|length), ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)])" "$out/io-pos.jsonl"
-    jq -se "length==4 and all(.[1:][]; .status==\"attributed\" and .suspected_cause==\"block_io\" and ([.evidence[]|select(.metric==\"pread64\")]|length)>0 and ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)>0)" "$out/io-pos.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([]) and .status==\"attributed\" and .suspected_cause==\"block_io\" and ([.evidence[]|select(.metric==\"pread64\")]|length)>0 and ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)>0)" "$out/io-pos.jsonl" >/dev/null
 
     # Negative: hot page-cache buffered pread (warm file, zero O_DIRECT, zero physical block I/O)
     echo "$back_mm rbps=max" > "$cg/worker/io.max"
@@ -195,7 +195,7 @@ while True:
     [[ $(sha256sum < "$out/io-neg.jsonl") == "$(sha256sum < "$out/io-neg.replay")" ]]
     rm -f "$out/io-neg.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)])" "$out/io-neg.jsonl"
-    jq -se "length==4 and all(.[1:][]; .suspected_cause!=\"block_io\" and ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)==0 and all(.data_quality[]; select(.scope!=\"stack\") | .status==\"ok\" and (.lost_events//0)==0 and (.map_full//0)==0 and (.missing_pair//0)==0 and (.late_events//0)==0))" "$out/io-neg.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([]) and .suspected_cause!=\"block_io\" and ([.evidence[]|select(.metric==\"block_sync_issue_complete\")]|length)==0)" "$out/io-neg.jsonl" >/dev/null
     echo "PASS block_io_pos_neg: 3/3 block_io positive (pread64+block_sync_issue_complete), 0/3 false positive on hot page-cache negative, replay byte-identical"
 '
 
@@ -238,7 +238,7 @@ while True:
     [[ $(sha256sum < "$out/reclaim-pos.jsonl") == "$(sha256sum < "$out/reclaim-pos.replay")" ]]
     rm -f "$out/reclaim-pos.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)])" "$out/reclaim-pos.jsonl"
-    jq -se "length==4 and any(.[1:][]; ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)>0 and all(.data_quality[]; select(.scope!=\"stack\") | .status==\"ok\" and (.lost_events//0)==0 and (.map_full//0)==0 and (.missing_pair//0)==0 and (.late_events//0)==0))" "$out/reclaim-pos.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([])) and any(.[1:][]; ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)>0)" "$out/reclaim-pos.jsonl" >/dev/null
 
     # Negative: same clean file reads with memory.high=max (zero reclaim)
     echo max > "$cg/worker/memory.high"
@@ -258,7 +258,7 @@ while True:
     [[ $(sha256sum < "$out/reclaim-neg.jsonl") == "$(sha256sum < "$out/reclaim-neg.replay")" ]]
     rm -f "$out/reclaim-neg.replay"
     jq -sc ".[1:] | map([.status,.suspected_cause,.reasons, ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)])" "$out/reclaim-neg.jsonl"
-    jq -se "length==4 and all(.[1:][]; .suspected_cause!=\"direct_reclaim\" and ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)==0 and all(.data_quality[]; select(.scope!=\"stack\") | .status==\"ok\" and (.lost_events//0)==0 and (.map_full//0)==0 and (.missing_pair//0)==0 and (.late_events//0)==0))" "$out/reclaim-neg.jsonl" >/dev/null
+    jq -L scripts -se "include \"quality\"; length==4 and all(.[1:][]; quality_ok([]) and .suspected_cause!=\"direct_reclaim\" and ([.evidence[]|select(.metric==\"direct_reclaim\")]|length)==0)" "$out/reclaim-neg.jsonl" >/dev/null
     echo "PASS reclaim_pos_neg: real direct_reclaim events captured under memcg pressure, 0/3 false positive without pressure, replay byte-identical"
 '
 
