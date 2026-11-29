@@ -208,6 +208,8 @@
 | `8e41ed9` | 2026-11-29 | OpenAI GPT Pro + OpenAI Codex | `docs/AUDIT-GPT-PRO-R4.md`；归档 GPT Pro 第四轮独立复审（**91/100**，零 P0） | 自动化双次稳定提取 | 原文归档用于 v4.3 冲 94+ 闭环 |
 | `a045539` | 2026-11-29 | Antigravity (Gemini) | `internal/web` 闭合 R5 联合配额+IRQ 与必需域评分、N3 切题卡片清空、P2-1 双 syscall 链、P2-3 文档数据同步 | 已单测验证全部 4 项 | `go vet` 与 `go test -v ./internal/web/...` 全通 |
 | `16f0bdb` | 2026-11-29 | OpenAI Codex (GPT-6) | 核心 `Report.RejectionScopes`、P2-2 `cpu_accounting` 缺域拒判、压力录制显式 `replay`+`cmp`+SHA-256 校验 | 已授权补齐 5 个合成单测质量域 | 全量 `go vet/test`、7 份归档与 9 窗压力录制逐字节一致、BPF 零残留 |
+| `c3266b8` | 2026-11-29 | Antigravity (Gemini) | `internal/web` 接入 `RejectionScopes`；原生 openEuler 6.6 双架构 `futex`/`block_io`/`direct_reclaim` 三类事件链正负例脚本与证据归档 | 已复核 12 份录制回放与双架构原始/过滤快照 | 原生 `6.6.0-28.0.0.34.oe2403` `aarch64` 与 `x86_64` 均 4/4 通过 |
+| `1e1388b` | 2026-11-29 | OpenAI GPT Pro + OpenAI Codex | `docs/AUDIT-GPT-PRO-R5.md`；归档 GPT Pro 第五轮独立复审（**94/100，零 P0、零 P1**） | 自动化双次稳定提取 | 原文归档，两项 P1 全部关闭 |
 
 *(注：向官方 GitLab 正式提交前，须由团队成员完成代码与文档逐项审阅，并在最终版本更新“人工复核”列及 x86_64 实测结果。)*
 

@@ -12,8 +12,9 @@
 | 原生 BTF | `/sys/kernel/btf/vmlinux`（4.7 MiB） | `/sys/kernel/btf/vmlinux`（4.8 MiB） |
 | cgroup 层级 | 统一 `cgroup2fs`（`systemd.unified_cgroup_hierarchy=1`） | 统一 `cgroup2fs`（`systemd.unified_cgroup_hierarchy=1`） |
 | 目标机 Go / Clang | `none` / `none` | `none` / `none` |
-| 二进制 SHA-256 | `669464d7f12b6ad0947505ee6a098995f04f7b35f46856102250ddedd646948e`（9,703,557 B） | `e91e7b62ae556ffab6a16252ccb5a89209bd32244f41c8c6ebf407a010465571`（10,130,570 B） |
-| 原始证据包 | [openeuler66-arm64-evidence.tar.gz](../testdata/evaluation/openeuler66-arm64-evidence.tar.gz) | [openeuler66-amd64-evidence.tar.gz](../testdata/evaluation/openeuler66-amd64-evidence.tar.gz) |
+| 基础 6 项二进制 SHA-256（`82bc54e`） | `669464d7f12b6ad0947505ee6a098995f04f7b35f46856102250ddedd646948e`（9,703,557 B） | `e91e7b62ae556ffab6a16252ccb5a89209bd32244f41c8c6ebf407a010465571`（10,130,570 B） |
+| 三类事件链二进制 SHA-256（`c3266b8`） | `4b7662abd11d061ac0a4f3771614d8e9774734a31fa41154044752751c7a0b6e` | `c92d8a0630b757bb34fc734069d7ea38bd9985b0b083d4a1c47cab0145d51f21` |
+| 原始证据包 | [openeuler66-arm64-evidence.tar.gz](../testdata/evaluation/openeuler66-arm64-evidence.tar.gz) · [chains](../testdata/evaluation/openeuler66-arm64-chains.tar.gz) | [openeuler66-amd64-evidence.tar.gz](../testdata/evaluation/openeuler66-amd64-evidence.tar.gz) · [chains](../testdata/evaluation/openeuler66-amd64-chains.tar.gz) |
 
 ## 二、6 项真机验收逐项结果
 

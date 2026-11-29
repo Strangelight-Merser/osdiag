@@ -56,18 +56,19 @@ type Facts struct {
 
 type Report struct {
 	Facts
-	Status         string   `json:"status"` // normal | attributed | insufficient_evidence
-	SuspectedCause *string  `json:"suspected_cause"`
-	RuleID         *string  `json:"rule_id"`
-	EvidenceIDs    []string `json:"evidence_ids"`
-	Reasons        []string `json:"reasons"` // 降级稳定原因码：too_few_requests / unlinked_io / multiple_supported_causes 等
+	Status          string   `json:"status"` // normal | attributed | insufficient_evidence
+	SuspectedCause  *string  `json:"suspected_cause"`
+	RuleID          *string  `json:"rule_id"`
+	EvidenceIDs     []string `json:"evidence_ids"`
+	Reasons         []string `json:"reasons"`                    // 降级稳定原因码：too_few_requests / unlinked_io / multiple_supported_causes 等
+	RejectionScopes []string `json:"rejection_scopes,omitempty"` // 质量类拒判时由核心直接输出的致拒质量域，供前端盲测评分复用
 }
 ```
 
 ### 质量与降级硬约定
 - `0` 与 `null` 严格区分：纯 map 聚合路径没有 ringbuf 传输通道时，`lost_events` 填 `null` 而不填 `0`。
 - 长跑场景下 per-TID 表使用有界 `BPF_MAP_TYPE_LRU_HASH` 或显式清理策略，并将确认因满表失败的次数单独计入 `map_full`。
-- 关键配对表受损或同时满足两条独立根因时，返回 `status: "insufficient_evidence"`，绝不瞎猜。
+- 关键配对表受损或同时满足两条独立根因时，返回 `status: "insufficient_evidence"`，绝不瞎猜；质量类拒判时 `rejection_scopes` 仅列出真正触发本次拒判的作用域（不含可选 `stack`）。`osdiag replay` 对旧版不含 `rejection_scopes` 的历史归档重算并确认得出相同拒判后，保留原 JSON 形状以维持逐字节兼容。
 
 ---
 
