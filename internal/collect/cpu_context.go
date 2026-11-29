@@ -191,6 +191,8 @@ func counterReads(old, cur diagnose.Span, origin int64) *diagnose.CounterReads {
 func appendCPUContext(f *diagnose.Facts, old, cur cpuContext) {
 	q := diagnose.Quality{CounterReads: counterReads(old.groupRead, cur.groupRead, cur.originUS), Scope: "cgroup", Status: "ok", Reasons: []string{}}
 	if cur.cfsMigrations != old.cfsMigrations {
+		delta := cur.cfsMigrations - old.cfsMigrations
+		q.Migrations = &delta
 		q.Status, q.Reasons = "unavailable", []string{"cgroup_membership_changed"}
 	} else if old.cfsHierarchyChanged || cur.cfsHierarchyChanged {
 		q.Status, q.Reasons = "unavailable", []string{"cgroup_hierarchy_changed"}

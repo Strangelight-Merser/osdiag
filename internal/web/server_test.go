@@ -2,12 +2,14 @@ package web
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -377,4 +379,203 @@ func TestP13ValidRelationsBlockDisjointCFSCounterexamples(t *testing.T) {
 				tc.entry, goodPicks, tc.wantChains, good)
 		}
 	}
+}
+
+type jsScoreCase struct {
+	Name            string            `json:"name"`
+	Verdict         verdictView       `json:"verdict"`
+	PickedEvidence  map[string]string `json:"picked_evidence,omitempty"`
+	PickedQuality   []string          `json:"picked_quality,omitempty"`
+	AlgoMatchesTrth *bool             `json:"algo_matches_truth,omitempty"`
+	WantScore       int               `json:"want_score"`
+}
+
+func pickMap(rep diagnose.Report, ids ...string) map[string]string {
+	byID := make(map[string]string, len(rep.Evidence))
+	for _, e := range rep.Evidence {
+		byID[e.ID] = e.Metric
+	}
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		out[id] = byID[id]
+	}
+	return out
+}
+
+func TestEmbeddedJSScoringViaNode(t *testing.T) {
+	var jsCases []jsScoreCase
+
+	// 1. Live patched openEuler 6.6.0.osdiag counterexamples (B, C, D)
+	archive := filepath.Join("..", "..", "testdata", "evaluation", "olk66-cfs-throttle-ab-arm64.tar.gz")
+	if _, err := os.Stat(archive); err == nil {
+		tmp := t.TempDir()
+		for _, tc := range []struct {
+			label      string
+			entry      string
+			rowIdx     int
+			wantChains int
+		}{
+			{"patched_B", "patched/B_pure_quota25.jsonl", 1, 1},
+			{"patched_C", "patched/C_mixed_quota10_both.jsonl", 1, 2},
+			{"patched_D", "patched/D_mixed_quota5_heavy.jsonl", 1, 2},
+		} {
+			data := readTarEntry(t, archive, tc.entry)
+			p := filepath.Join(tmp, filepath.Base(tc.entry))
+			if err := os.WriteFile(p, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := LoadFiles([]string{p}, false, "", nil, false)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.entry, err)
+			}
+			rep := loaded[tc.rowIdx].Report
+			v := buildVerdict(loaded[tc.rowIdx])
+			byID := make(map[string]diagnose.Evidence, len(rep.Evidence))
+			for _, e := range rep.Evidence {
+				byID[e.ID] = e
+			}
+			var wOv, tID, wDisjoint, wCPU, rCPU string
+			for _, rel := range v.ValidRelations {
+				if rel.Chain == "cgroup_throttle" && wOv == "" && len(rel.IDs) == 2 {
+					wOv, tID = rel.IDs[0], rel.IDs[1]
+				}
+				if rel.Chain == "cpu" && wCPU == "" && len(rel.IDs) == 2 {
+					wCPU, rCPU = rel.IDs[0], rel.IDs[1]
+				}
+			}
+			if tc.wantChains == 1 {
+				tSpan := byID[tID].Window
+				for _, id := range v.EvidenceIDs {
+					e := byID[id]
+					if (e.Metric == diagnose.WakeWait || e.Metric == diagnose.PreemptWait) &&
+						spanIntersect(e.Window, tSpan).StartUS >= spanIntersect(e.Window, tSpan).EndUS {
+						wDisjoint = id
+						break
+					}
+				}
+				jsCases = append(jsCases,
+					jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID), WantScore: 0},
+					jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID, wOv), WantScore: 50},
+				)
+			} else {
+				var tDisjoint, wOvForDisjoint string
+				for _, rel := range v.ValidRelations {
+					if rel.Chain != "cgroup_throttle" || len(rel.IDs) != 2 {
+						continue
+					}
+					if spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).StartUS >= spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).EndUS {
+						wOvForDisjoint, tDisjoint = rel.IDs[0], rel.IDs[1]
+						break
+					}
+				}
+				jsCases = append(jsCases,
+					jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint), WantScore: 0},
+					jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint, wOvForDisjoint), WantScore: 50},
+				)
+			}
+		}
+	}
+
+	// 2. Dual distinct slow syscalls (clock_nanosleep + poll)
+	tid := uint32(77)
+	zero := uint64(0)
+	okQ := func(scope string) diagnose.Quality {
+		return diagnose.Quality{Scope: scope, Status: "ok", LostEvents: &zero, MapFull: &zero, MissingPair: &zero, Reasons: []string{}}
+	}
+	multiSyscallRep := diagnose.Decide(diagnose.Facts{
+		SchemaVersion: diagnose.SchemaVersion,
+		Ruleset:       diagnose.WindowRuleset,
+		Origin:        "test_fixture",
+		Window:        diagnose.Span{StartUS: 0, EndUS: 1000000},
+		Victim:        diagnose.Object{TID: &tid},
+		DataQuality: []diagnose.Quality{
+			okQ("sched"), okQ("block"), okQ("syscall"), okQ("futex"), okQ("reclaim"),
+		},
+		Evidence: []diagnose.Evidence{
+			{ID: "s1", Object: diagnose.Object{TID: &tid}, Window: diagnose.Span{StartUS: 0, EndUS: 300000}, Metric: "syscall:clock_nanosleep", Value: 300000, Unit: "us", Samples: 1, Sources: []string{"raw_syscalls:sys_enter"}},
+			{ID: "s2", Object: diagnose.Object{TID: &tid}, Window: diagnose.Span{StartUS: 400000, EndUS: 700000}, Metric: "syscall:poll", Value: 300000, Unit: "us", Samples: 1, Sources: []string{"raw_syscalls:sys_enter"}},
+		},
+	})
+	vMultiSys := buildVerdict(CaseInput{Report: multiSyscallRep})
+	jsCases = append(jsCases,
+		jsScoreCase{Name: "multi_syscall_one_0", Verdict: vMultiSys, PickedEvidence: pickMap(multiSyscallRep, "s1"), WantScore: 0},
+		jsScoreCase{Name: "multi_syscall_both_50", Verdict: vMultiSys, PickedEvidence: pickMap(multiSyscallRep, "s1", "s2"), WantScore: 50},
+	)
+
+	// 3. cgroup_confounded.jsonl row 7 (index 6): CPU relation + quota + IRQ
+	cgPath := filepath.Join("..", "..", "testdata", "recordings", "cgroup_confounded.jsonl")
+	if loaded, err := LoadFiles([]string{cgPath}, false, "", nil, false); err == nil && len(loaded) >= 7 {
+		rep := loaded[6].Report
+		v := buildVerdict(loaded[6])
+		var wID, rID, cgID, irqID string
+		for _, rel := range v.ValidRelations {
+			if rel.Chain == "cpu" && len(rel.IDs) == 2 {
+				wID, rID = rel.IDs[0], rel.IDs[1]
+				break
+			}
+		}
+		for _, id := range v.EvidenceIDs {
+			for _, e := range rep.Evidence {
+				if e.ID != id {
+					continue
+				}
+				if e.Metric == diagnose.CgroupThrottled && cgID == "" {
+					cgID = id
+				}
+				if e.Metric == diagnose.IRQTime && irqID == "" {
+					irqID = id
+				}
+			}
+		}
+		if wID != "" && rID != "" && cgID != "" && irqID != "" {
+			jsCases = append(jsCases,
+				jsScoreCase{Name: "cgroup_confounded_missing_irq_33", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID), WantScore: 33},
+				jsScoreCase{Name: "cgroup_confounded_full_50", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID, irqID), WantScore: 50},
+			)
+		}
+	}
+
+	// 4. Dual unavailable (sched + cgroup) & optional stack cannot substitute core rejection scope
+	qualRep := diagnose.Decide(diagnose.Facts{
+		SchemaVersion: diagnose.SchemaVersion,
+		Ruleset:       diagnose.WindowRuleset,
+		Origin:        "test_fixture",
+		Window:        diagnose.Span{StartUS: 0, EndUS: 1000000},
+		Victim:        diagnose.Object{TID: &tid},
+		DataQuality: []diagnose.Quality{
+			{Scope: "sched", Status: "unavailable", LostEvents: &zero, MapFull: &zero, MissingPair: &zero, Reasons: []string{"sched_unavailable"}},
+			okQ("block"), okQ("syscall"), okQ("futex"), okQ("reclaim"),
+			{Scope: "cgroup", Status: "unavailable", Reasons: []string{"cgroup_hierarchy_changed"}},
+			{Scope: "stack", Status: "unavailable", Reasons: []string{"stack_disabled"}},
+		},
+	})
+	vQual := buildVerdict(CaseInput{Report: qualRep})
+	jsCases = append(jsCases,
+		jsScoreCase{Name: "quality_only_cgroup_0", Verdict: vQual, PickedQuality: []string{"cgroup"}, WantScore: 0},
+		jsScoreCase{Name: "quality_only_stack_0", Verdict: vQual, PickedQuality: []string{"stack"}, WantScore: 0},
+		jsScoreCase{Name: "quality_core_sched_50", Verdict: vQual, PickedQuality: []string{"sched"}, WantScore: 50},
+	)
+
+	payload, err := json.Marshal(jsCases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outPath := os.Getenv("OSDIAG_EXPORT_JS_CASES"); outPath != "" {
+		if err := os.WriteFile(outPath, payload, 0600); err != nil {
+			t.Fatalf("write %s: %v", outPath, err)
+		}
+	}
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Logf("node not in PATH (%v); exported %d cases if OSDIAG_EXPORT_JS_CASES set", err, len(jsCases))
+		return
+	}
+	script := filepath.Join("..", "..", "scripts", "test_web_js_scoring.mjs")
+	cmd := exec.Command(nodeBin, script)
+	cmd.Stdin = bytes.NewReader(payload)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node %s failed: %v\n%s", script, err, out)
+	}
+	t.Log(strings.TrimSpace(string(out)))
 }

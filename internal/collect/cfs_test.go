@@ -188,7 +188,7 @@ func TestCFSMembershipEpoch(t *testing.T) {
 			var f diagnose.Facts
 			appendCPUContext(&f, a, b)
 			q := f.DataQuality[0]
-			if q.Status != "unavailable" || !reflect.DeepEqual(q.Reasons, []string{"cgroup_membership_changed"}) || len(q.Cgroups) != 0 {
+			if q.Status != "unavailable" || !reflect.DeepEqual(q.Reasons, []string{"cgroup_membership_changed"}) || len(q.Cgroups) != 0 || q.Migrations == nil || *q.Migrations != tc.moves {
 				t.Fatal(q)
 			}
 		})

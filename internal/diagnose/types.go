@@ -74,6 +74,7 @@ type Quality struct {
 	LostEvents       *uint64        `json:"lost_events"`  // 0=已测且为零，nil=不适用或不可测
 	MapFull          *uint64        `json:"map_full"`     // 仅计确认因容量满失败的插入
 	MissingPair      *uint64        `json:"missing_pair"` // 在途未完请求不立即计入
+	Migrations       *uint64        `json:"migrations,omitempty"`
 	Reasons          []string       `json:"reasons"`
 }
 

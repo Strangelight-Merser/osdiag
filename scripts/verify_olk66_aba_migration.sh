@@ -53,10 +53,15 @@ echo "$target" > "$cg/B/cgroup.procs"
 sleep .45
 echo "$target" > "$cg/A/cgroup.procs"
 wait "$observer"
-jq -se --argjson group "$(stat -c %i "$cg/A")" --argjson peer "${pids[2]}" 'length==3 and (.[1] | .status=="insufficient_evidence" and .suspected_cause==null
-    and .reasons==["cgroup_unverified"]
-    and any(.data_quality[]; .scope=="cgroup" and .status=="unavailable" and .reasons==["cgroup_membership_changed"])
-    and any(.evidence[]; .metric=="cfs_throttle_span" and .object.cpu==1 and .object.cgroup_id==$group)
-    and any(.evidence[]; .metric=="cpu_run" and .object.tid==$peer and .object.cpu==1)
-    and any(.evidence[]; (.metric=="runnable_preempt" or .metric=="runnable_wakeup") and .object.cpu==1))' "$out" >/dev/null
-echo "PASS A->B->A: window 2 rejected (cgroup_unverified), recording $out"
+jq -se --argjson group "$(stat -c %i "$cg/A")" --argjson peer "${pids[2]}" 'length==3
+    and (.[1] | .status=="insufficient_evidence" and .suspected_cause==null
+        and .reasons==["cgroup_unverified"]
+        and any(.data_quality[]; .scope=="cgroup" and .status=="unavailable" and .reasons==["cgroup_membership_changed"] and (.migrations // 0) >= 2)
+        and any(.evidence[]; .metric=="cfs_throttle_span" and .object.cpu==1 and .object.cgroup_id==$group)
+        and any(.evidence[]; .metric=="cpu_run" and .object.tid==$peer and .object.cpu==1)
+        and any(.evidence[]; (.metric=="runnable_preempt" or .metric=="runnable_wakeup") and .object.cpu==1))
+    and (.[2] | any(.data_quality[]; .scope=="cgroup" and .status=="ok")
+        and any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok" and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0)
+        and ((.status=="attributed" and .suspected_cause=="cgroup_throttle")
+             or (.status=="insufficient_evidence" and .reasons==["multiple_supported_causes"])))' "$out" >/dev/null
+echo "PASS A->B->A: window 2 rejected (cgroup_unverified), window 3 recovered, recording $out"

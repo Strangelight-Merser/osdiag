@@ -39,13 +39,36 @@ if [[ -r /boot/vmlinuz-$release ]]; then image_hash=$(digest "/boot/vmlinuz-$rel
 if [[ -r /boot/config-$release ]]; then config_hash=$(digest "/boot/config-$release"); fi
 binary_hash=$(digest "$bin")
 patch_hash=$(digest kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)
-commit=${OSDIAG_GIT_COMMIT:-$(git rev-parse HEAD)}
+commit=${OSDIAG_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo "")}
+tree=${OSDIAG_GIT_TREE:-$(git rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")}
+if [[ -n ${OSDIAG_GIT_DIRTY:-} ]]; then
+    dirty=$OSDIAG_GIT_DIRTY
+elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    [[ -z $(git status --porcelain --untracked-files=no) ]] && dirty=false || dirty=true
+else
+    dirty=null
+fi
+# Extract Go embedded VCS metadata directly from the static ELF binary (no Go toolchain required on target).
+read -r bin_vcs_rev bin_vcs_mod < <(python3 - "$bin" <<'PYVCS'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+rev = re.search(rb"vcs\.revision=([0-9a-f]{40})", data)
+mod = re.search(rb"vcs\.modified=(true|false)", data)
+print(rev.group(1).decode() if rev else "", mod.group(1).decode() if mod else "")
+PYVCS
+)
 jq -n --arg binary "$binary_hash" --arg release "$release" --arg version "$(cat /proc/version)" \
-    --arg image "$image_hash" --arg config "$config_hash" --arg patch "$patch_hash" --arg commit "$commit" \
-    '{osdiag_bin_sha256:$binary, kernel_release:$release, kernel_proc_version:$version,
+    --arg image "$image_hash" --arg config "$config_hash" --arg patch "$patch_hash" \
+    --arg commit "$commit" --arg tree "$tree" --argjson dirty "$dirty" \
+    --arg bin_rev "$bin_vcs_rev" --arg bin_mod "$bin_vcs_mod" \
+    '{osdiag_bin_sha256:$binary,
+      binary_vcs_revision:(if $bin_rev=="" then null else $bin_rev end),
+      binary_vcs_modified:(if $bin_mod=="" then null else ($bin_mod=="true") end),
+      kernel_release:$release, kernel_proc_version:$version,
       kernel_image_sha256:(if $image=="" then null else $image end),
       kernel_config_sha256:(if $config=="" then null else $config end),
-      patch_sha256:$patch, baseline_source_tag:"6.6.0-28.0.0.34.oe2403", git_commit:$commit}' > "$out/manifest.json"
+      patch_sha256:$patch, baseline_source_tag:"6.6.0-28.0.0.34.oe2403",
+      git_commit:$commit, git_tree:(if $tree=="" then null else $tree end), git_dirty:$dirty}' > "$out/manifest.json"
 
 # 1. Doctor + tracefs capability check
 "$bin" doctor > "$out/doctor.json"
@@ -122,7 +145,7 @@ peer=$!
 # A_pure_cpu           : max quota + same-core peer (pure CPU contention)
 # B_pure_quota25       : 25% ancestor quota + off-core peer (pure CFS throttle -> stock insufficient coverage vs patched exact cgroup_throttle)
 # C_mixed_quota10_both : 10% ancestor quota + same-core peer (both >20% -> stock blind cpu_contention vs patched exact split!)
-# D_mixed_quota5_heavy : 5% ancestor quota + same-core peer (heavy quota + peer -> stock cgroup_quota_confounded vs patched exact split!)
+# D_mixed_quota5_heavy : 5% ancestor quota + same-core peer (heavy quota + peer -> stock 3/3 cpu_contention without second chain vs patched exact split!)
 # E_relax_quota        : max quota + same-core peer (causal recovery -> 0 us throttle, cpu_contention)
 rm -f "$out/all.jsonl"
 for stage in A_pure_cpu B_pure_quota25 C_mixed_quota10_both D_mixed_quota5_heavy E_relax_quota; do

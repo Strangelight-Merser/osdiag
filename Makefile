@@ -18,6 +18,7 @@ internal/collect/sched_bpfel.go: bpf/sched.bpf.c bpf/w2.h bpf/reclaim_pair.h bpf
 	go generate ./internal/collect
 dist/osdiag-linux-%: internal/collect/sched_bpfel.go $(shell find cmd internal -name '*.go') go.mod go.sum internal/web/index.html
 	mkdir -p dist
+	git config --global --add safe.directory "$(CURDIR)" 2>/dev/null || true
 	CGO_ENABLED=0 GOOS=linux GOARCH=$* go build -trimpath -o $@ ./cmd/osdiag
 
 .PHONY: test-cpu
@@ -71,3 +72,10 @@ test-redis: build-arm64 build-amd64
 .PHONY: test-stress
 test-stress: build-arm64 build-amd64
 	docker run --rm --privileged --pid=host -v "$(CURDIR):/src" -v /sys/kernel/btf:/sys/kernel/btf:ro $(IMAGE) bash scripts/test_stress_recovery.sh
+
+.PHONY: test-web-js
+test-web-js: build-docker
+	@mkdir -p build
+	docker run --rm -v "$(CURDIR):/src" -e OSDIAG_EXPORT_JS_CASES=/src/build/web_js_cases.json $(IMAGE) go test -count=1 -v -run '^TestEmbeddedJSScoringViaNode$$' ./internal/web
+	node scripts/test_web_js_scoring.mjs < build/web_js_cases.json
+	@rm -f build/web_js_cases.json

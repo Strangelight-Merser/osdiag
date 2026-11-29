@@ -134,18 +134,18 @@
 ### 5.5 多场景正负验证矩阵（`make test-matrix`）
 
 为避免“只测正例不测负例”导致的虚高准确率，验证矩阵严格分两层独立统计，绝不混算（完整混淆矩阵与原始证据包见 [evaluation-matrix.md](evaluation-matrix.md) 与 `testdata/evaluation/linuxkit-arm64.tar.gz`）：
-- **真实内核 `kernel_run`（ARM64 LinuxKit 6.12.76，计分 19 样本）**：覆盖 5 类请求级正例 + 外部同核正例（8 正例），以及健康 HTTP、异核竞争、预热页缓存读、祖先 cgroup 配额混淆、低载短睡眠 Python（11 负例）。实测**条件准确率 10/10（100.0%）**、**假阳性率 FPR 0/11（0.0%）**、**正例有效覆盖率 8/8（100.0%）**；全部录制的 `osdiag replay` 逐字节一致，退出后 `bpftool` prog/map/link ID 零残留。
+- **真实内核 `kernel_run`（ARM64 LinuxKit 6.12.76，计分 19 样本）**：覆盖 5 类请求级正例 + 外部同核正例（8 正例），以及健康 HTTP、异核竞争、预热页缓存读、祖先 cgroup 配额混淆、低载短睡眠 Python（11 负例）。实测**条件准确率 10/10（100.0%）**、**假阳性率 FPR 0/11（0.0%）**、**正例有效覆盖率 8/8（100.0%）**；全部录制的原始 `Facts` 逐字节不变、当前引擎 `osdiag replay` 裁定完全一致（历史压缩归档的派生字段版本差异见 [ARCHIVE-MANIFEST.md](../testdata/ARCHIVE-MANIFEST.md)），退出后 `bpftool` prog/map/link ID 零残留。
 - **冻结算法边界 `test_fixture`（28 用例）**：覆盖 `v1` 与 `window.v1` 五类正例、健康/短睡眠、`cache_hit`、`read_eagain`、异核、双因叠加、79%/80% 覆盖边界、配额/IRQ 混淆、四类质量退化，**28/28（100.0%）**全部通过。
 
 ### 5.6 真实服务（Redis 7.2）单变量因果干预与高压退化恢复（`make test-redis` / `make test-stress`）
 
 - **Redis 7.2 六阶段因果干预**：在未修改源码、零业务埋点的官方 `redis-server 7.2.14` 上，通过 `osdiag observe --pid --tid --diagnose` 配合独立 RESP2 客户端完成 6 阶段单变量因果干预，并归档完整客户端直方图（`testdata/recordings/redis_client_metrics.json`）与 25% 配额边界记录（`testdata/recordings/redis_quota25_boundary.jsonl`、`redis_quota25_mixed_run.tar.gz`，详见 [redis-intervention.md](redis-intervention.md)）。
-- **高压退化与恢复（`make test-stress`）**：在同一采集器实例上先施加高频调度压力，第 3–6 窗真实记录 `lost_events` 并诚实拒判；停止压力后第 7–9 窗平滑恢复 `slow_syscall` 归因，全部 9 窗回放逐字节一致、退出后 BPF 零残留（详见 [stress-recovery.md](stress-recovery.md)）。
+- **高压退化与恢复（`make test-stress`）**：在同一采集器实例上先施加高频调度压力，第 3–6 窗真实记录 `lost_events` 并诚实拒判；停止压力后第 7–9 窗平滑恢复 `slow_syscall` 归因，原始 `Facts` 与 9 窗裁定完全一致、退出后 BPF 零残留（详见 [stress-recovery.md](stress-recovery.md) 及 [ARCHIVE-MANIFEST.md](../testdata/ARCHIVE-MANIFEST.md)）。
 
 ### 5.7 原生 openEuler 24.03 LTS（Linux 6.6）双架构实机验收与边界说明
 - **双架构原生 6.6 五类事件链全闭环**（详见 [openeuler66-verification.md](openeuler66-verification.md) 与原始证据包 `testdata/evaluation/openeuler66-{arm64,amd64}-{evidence,chains}.tar.gz`）：预编译静态二进制 `dist/osdiag-linux-arm64` 与 `dist/osdiag-linux-amd64` 均在**无 Go、无 Clang** 的原生 `openEuler 24.03 (LTS)`（内核 `6.6.0-28.0.0.34.oe2403.aarch64` 与 `6.6.0-28.0.0.34.oe2403.x86_64`，原生 4.7/4.8 MiB BTF，统一 `cgroup2fs`）上全部通过：
   * 基础 6 项：`doctor`（14 探针实载/挂载/卸载）、`smoke`、7 份归档逐字节 `replay`、`external_live`（`syscall.slow.v1`）、`cgroup_quota`（无配额 3/3 `cpu_contention` vs 祖先配额 3/3 `cgroup_quota_confounded`）、退出后 `osdiag` BPF 零残留；
-  * 三类补全事件链正负例（双架构均逐字节 `replay` 通过且含原始/过滤后 `bpftool` 快照）：`futex` 正例 3/3 `futex_wait` / EAGAIN 负例 0/3、`block_io` 正例 3/3 `block_io`（双层 loop 实配对 `pread64` + `block_sync_issue_complete`） / 热页缓存负例 0/3、`direct_reclaim` 真实捕获 memcg 回收事件（ARM64 1,625–1,852 条/窗、amd64 757–898 条/窗） / 无压负例 0 条。
+  * 三类补全事件链正负例（双架构均由原采集版本通过逐字节 `replay`，并在 `v5.1+` 保持 `Facts` 与裁定完全一致，含原始/过滤后 `bpftool` 快照）：`futex` 正例 3/3 `futex_wait` / EAGAIN 负例 0/3、`block_io` 正例 3/3 `block_io`（双层 loop 实配对 `pread64` + `block_sync_issue_complete`） / 热页缓存负例 0/3、`direct_reclaim` 真实捕获 memcg 回收事件（ARM64 1,625–1,852 条/窗、amd64 757–898 条/窗） / 无压负例 0 条。
 - **验证与功能边界**：性能开销 4 档基准与 Redis 吞吐实测在 HVF/LinuxKit 硬件虚拟化环境测得（软件仿真 x86_64 TCG 不用于性能压测）；可选 LLM 解释层仅作为只读锁定 `Report` JSON 的自然语言翻译器，严禁参与根因裁定。
 
 ### 5.8 openEuler OLK-6.6 最小调度器内核补丁与实机 A/B 对照

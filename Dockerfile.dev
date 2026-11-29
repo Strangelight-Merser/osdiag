@@ -7,3 +7,4 @@ ENV GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+RUN dnf --disablerepo='*' --enablerepo=OS,everything --setopt=max_parallel_downloads=10 install -y git-core && dnf clean all
