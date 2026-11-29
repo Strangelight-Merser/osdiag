@@ -1,7 +1,10 @@
 package web
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -181,5 +184,197 @@ func TestR5RejectionScoringBoundariesAndR3StrictEvidenceIDs(t *testing.T) {
 	covR3 := computeCauseStackCoverage(r3Rep)
 	if covR3.ValidCauseSamples != 0 || covR3.TotalCauseIntervals != 1 || covR3.CoveredIntervals != 0 {
 		t.Fatalf("R3-P2 failed: uncited interval inflated coverage: %+v", covR3)
+	}
+}
+
+func readTarEntry(t *testing.T, tarGzPath, wantSuffix string) []byte {
+	t.Helper()
+	f, err := os.Open(tarGzPath)
+	if err != nil {
+		t.Fatalf("open %s: %v", tarGzPath, err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatalf("gzip %s: %v", tarGzPath, err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar next: %v", err)
+		}
+		if strings.HasSuffix(hdr.Name, wantSuffix) {
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("read %s: %v", hdr.Name, err)
+			}
+			return data
+		}
+	}
+	t.Fatalf("entry %s not found in %s", wantSuffix, tarGzPath)
+	return nil
+}
+
+func matchedChainsForPicks(rels []evidenceRelation, picks ...string) map[string]bool {
+	set := make(map[string]bool, len(picks))
+	for _, id := range picks {
+		set[id] = true
+	}
+	out := map[string]bool{}
+	for _, rel := range rels {
+		ok := len(rel.IDs) > 0
+		for _, id := range rel.IDs {
+			if !set[id] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out[rel.Chain] = true
+		}
+	}
+	return out
+}
+
+func TestP13ValidRelationsBlockDisjointCFSCounterexamples(t *testing.T) {
+	// 1) Synthetic check: runnable + cpu_run overlapping ONLY inside an authoritative CFS throttle span
+	//    must NOT form a valid "cpu" relation.
+	tid, peer, cpu := uint32(10), uint32(20), uint32(1)
+	cause := "cgroup_throttle"
+	ruleID := "cpu.cfs_throttle.v1"
+	syn := diagnose.Report{
+		Facts: diagnose.Facts{
+			SchemaVersion: 1,
+			Ruleset:       diagnose.WindowRuleset,
+			Origin:        "test_fixture",
+			Window:        diagnose.Span{StartUS: 0, EndUS: 1000000},
+			Victim:        diagnose.Object{TID: &tid},
+			Evidence: []diagnose.Evidence{
+				{ID: "w1", Object: diagnose.Object{TID: &tid, CPU: &cpu}, Window: diagnose.Span{StartUS: 100000, EndUS: 400000}, Metric: diagnose.WakeWait, Value: 300000, Unit: "us", Samples: 1},
+				{ID: "r1", Object: diagnose.Object{TID: &peer, CPU: &cpu}, Window: diagnose.Span{StartUS: 150000, EndUS: 350000}, Metric: diagnose.CPURun, Value: 200000, Unit: "us", Samples: 1},
+				{ID: "t1", Object: diagnose.Object{TID: &tid, CPU: &cpu}, Window: diagnose.Span{StartUS: 100000, EndUS: 400000}, Metric: diagnose.CFSThrottleSpan, Value: 300000, Unit: "us", Samples: 1},
+				{ID: "t2", Object: diagnose.Object{TID: &tid, CPU: &cpu}, Window: diagnose.Span{StartUS: 600000, EndUS: 900000}, Metric: diagnose.CFSThrottleSpan, Value: 300000, Unit: "us", Samples: 1},
+			},
+		},
+		Status:         "attributed",
+		SuspectedCause: &cause,
+		RuleID:         &ruleID,
+		EvidenceIDs:    []string{"w1", "r1", "t1", "t2"},
+	}
+	synRels := computeValidRelations(syn)
+	if matchedChainsForPicks(synRels, "w1", "r1")["cpu"] {
+		t.Fatalf("fully-throttled peer overlap must NOT form a valid cpu relation: %+v", synRels)
+	}
+	if matchedChainsForPicks(synRels, "w1", "t2")["cgroup_throttle"] {
+		t.Fatalf("disjoint runnable+CFS must NOT form a valid cgroup_throttle relation: %+v", synRels)
+	}
+	if !matchedChainsForPicks(synRels, "w1", "t1")["cgroup_throttle"] {
+		t.Fatalf("overlapping runnable+CFS must form a valid cgroup_throttle relation: %+v", synRels)
+	}
+
+	// 2) Real archived counterexamples from patched openEuler 6.6.0.osdiag:
+	//    Dynamically locate a real cited disjoint (runnable, cfs_throttle_span) pair and
+	//    an overlapping partner from each live recording (B, C, D) to prove disjoint cited
+	//    intervals cannot earn full score while adding the true overlapping partner succeeds.
+	archive := filepath.Join("..", "..", "testdata", "evaluation", "olk66-cfs-throttle-ab-arm64.tar.gz")
+	if _, err := os.Stat(archive); err != nil {
+		t.Skipf("archive not found: %v", err)
+	}
+	tmp := t.TempDir()
+	for _, tc := range []struct {
+		entry      string
+		rowIdx     int
+		wantChains int
+	}{
+		{"patched/B_pure_quota25.jsonl", 1, 1},
+		{"patched/C_mixed_quota10_both.jsonl", 1, 2},
+		{"patched/D_mixed_quota5_heavy.jsonl", 1, 2},
+	} {
+		data := readTarEntry(t, archive, tc.entry)
+		p := filepath.Join(tmp, filepath.Base(tc.entry))
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cases, err := LoadFiles([]string{p}, false, "", nil, false)
+		if err != nil {
+			t.Fatalf("%s LoadFiles: %v", tc.entry, err)
+		}
+		rep := cases[tc.rowIdx].Report
+		v := buildVerdict(cases[tc.rowIdx])
+		byID := make(map[string]diagnose.Evidence, len(rep.Evidence))
+		for _, e := range rep.Evidence {
+			byID[e.ID] = e
+		}
+		// Pick a real valid cgroup_throttle pair (wOv, tID) and a cited runnable wDisjoint disjoint from tID.
+		var wOv, tID, wDisjoint, wCPU, rCPU string
+		for _, rel := range v.ValidRelations {
+			if rel.Chain == "cgroup_throttle" && wOv == "" && len(rel.IDs) == 2 {
+				wOv, tID = rel.IDs[0], rel.IDs[1]
+			}
+			if rel.Chain == "cpu" && wCPU == "" && len(rel.IDs) == 2 {
+				wCPU, rCPU = rel.IDs[0], rel.IDs[1]
+			}
+		}
+		if wOv == "" || tID == "" {
+			t.Fatalf("%s row %d missing valid cgroup_throttle relation", tc.entry, tc.rowIdx)
+		}
+		tSpan := byID[tID].Window
+		// Prefer wCPU if disjoint from tSpan (matching R6 C/D counterexamples), else any cited runnable disjoint from tSpan.
+		if wCPU != "" && spanIntersect(byID[wCPU].Window, tSpan).StartUS >= spanIntersect(byID[wCPU].Window, tSpan).EndUS {
+			wDisjoint = wCPU
+		} else {
+			for _, id := range v.EvidenceIDs {
+				e := byID[id]
+				if (e.Metric == diagnose.WakeWait || e.Metric == diagnose.PreemptWait) &&
+					spanIntersect(e.Window, tSpan).StartUS >= spanIntersect(e.Window, tSpan).EndUS {
+					wDisjoint = id
+					break
+				}
+			}
+		}
+		if wDisjoint == "" {
+			t.Fatalf("%s row %d failed to find a cited runnable disjoint from %s", tc.entry, tc.rowIdx, tID)
+		}
+		var badPicks, goodPicks []string
+		if tc.wantChains == 1 {
+			badPicks = []string{wDisjoint, tID}
+			goodPicks = []string{wDisjoint, tID, wOv}
+		} else {
+			if wCPU == "" || rCPU == "" {
+				t.Fatalf("%s row %d missing valid cpu relation", tc.entry, tc.rowIdx)
+			}
+			// Pick a CFS span disjoint from wCPU so (wCPU, rCPU, tDisjoint) only satisfies cpu.
+			var tDisjoint, wOvForDisjoint string
+			for _, rel := range v.ValidRelations {
+				if rel.Chain != "cgroup_throttle" || len(rel.IDs) != 2 {
+					continue
+				}
+				candW, candT := rel.IDs[0], rel.IDs[1]
+				if spanIntersect(byID[wCPU].Window, byID[candT].Window).StartUS >= spanIntersect(byID[wCPU].Window, byID[candT].Window).EndUS {
+					wOvForDisjoint, tDisjoint = candW, candT
+					break
+				}
+			}
+			if tDisjoint == "" {
+				t.Fatalf("%s row %d failed to find CFS span disjoint from %s", tc.entry, tc.rowIdx, wCPU)
+			}
+			badPicks = []string{wCPU, rCPU, tDisjoint}
+			goodPicks = []string{wCPU, rCPU, tDisjoint, wOvForDisjoint}
+		}
+		bad := matchedChainsForPicks(v.ValidRelations, badPicks...)
+		if bad["cgroup_throttle"] || len(bad) >= tc.wantChains {
+			t.Fatalf("%s bad picks %v unexpectedly satisfied chains %v (want <%d without cgroup_throttle)",
+				tc.entry, badPicks, bad, tc.wantChains)
+		}
+		good := matchedChainsForPicks(v.ValidRelations, goodPicks...)
+		if !good["cgroup_throttle"] || len(good) < tc.wantChains {
+			t.Fatalf("%s good picks %v failed to satisfy %d chains including cgroup_throttle: got %v",
+				tc.entry, goodPicks, tc.wantChains, good)
+		}
 	}
 }

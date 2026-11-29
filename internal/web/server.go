@@ -103,6 +103,11 @@ type causeStackCoverage struct {
 	MatchedReason       string `json:"matched_reason,omitempty"`
 }
 
+type evidenceRelation struct {
+	Chain string   `json:"chain"`
+	IDs   []string `json:"ids"`
+}
+
 type verdictView struct {
 	Status             string                    `json:"status"`
 	SuspectedCause     *string                   `json:"suspected_cause"`
@@ -110,6 +115,7 @@ type verdictView struct {
 	EvidenceIDs        []string                  `json:"evidence_ids"`
 	Reasons            []string                  `json:"reasons"`
 	RequiredRoles      []string                  `json:"required_roles"`
+	ValidRelations     []evidenceRelation        `json:"valid_relations,omitempty"`
 	DegradedScopes     []string                  `json:"degraded_scopes,omitempty"`
 	CauseStackCoverage causeStackCoverage        `json:"cause_stack_coverage"`
 	WindowDurations    []diagnose.WindowDuration `json:"window_durations,omitempty"`
@@ -486,6 +492,246 @@ func computeCauseStackCoverage(r diagnose.Report) causeStackCoverage {
 	return cov
 }
 
+func spanIntersect(a, b diagnose.Span) diagnose.Span {
+	s := max(a.StartUS, b.StartUS)
+	e := min(a.EndUS, b.EndUS)
+	if s >= e {
+		return diagnose.Span{}
+	}
+	return diagnose.Span{StartUS: s, EndUS: e}
+}
+
+func spanUnion(spans []diagnose.Span) []diagnose.Span {
+	var valid []diagnose.Span
+	for _, s := range spans {
+		if s.StartUS < s.EndUS {
+			valid = append(valid, s)
+		}
+	}
+	if len(valid) <= 1 {
+		return valid
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].StartUS == valid[j].StartUS {
+			return valid[i].EndUS < valid[j].EndUS
+		}
+		return valid[i].StartUS < valid[j].StartUS
+	})
+	out := []diagnose.Span{valid[0]}
+	for _, s := range valid[1:] {
+		last := &out[len(out)-1]
+		if s.StartUS <= last.EndUS {
+			if s.EndUS > last.EndUS {
+				last.EndUS = s.EndUS
+			}
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func spanResidualPositive(a diagnose.Span, cut []diagnose.Span) bool {
+	if a.StartUS >= a.EndUS {
+		return false
+	}
+	cur := a.StartUS
+	for _, c := range cut {
+		if c.EndUS <= cur {
+			continue
+		}
+		if c.StartUS >= a.EndUS {
+			break
+		}
+		if c.StartUS > cur {
+			return true
+		}
+		if c.EndUS > cur {
+			cur = c.EndUS
+		}
+		if cur >= a.EndUS {
+			return false
+		}
+	}
+	return cur < a.EndUS
+}
+
+func victimOwned(v, o diagnose.Object) bool {
+	if v.TID == nil || o.TID == nil || *v.TID != *o.TID {
+		return false
+	}
+	if v.TGID != nil && o.TGID != nil && *v.TGID != *o.TGID {
+		return false
+	}
+	return true
+}
+
+// computeValidRelations derives authoritative overlapping evidence relations directly
+// from r.Evidence and r.EvidenceIDs so blind-test scoring cannot be bypassed with
+// disjoint cited intervals that merely match metric roles.
+func computeValidRelations(r diagnose.Report) []evidenceRelation {
+	if len(r.EvidenceIDs) == 0 {
+		return nil
+	}
+	cited := make(map[string]bool, len(r.EvidenceIDs))
+	for _, id := range r.EvidenceIDs {
+		cited[id] = true
+	}
+
+	// Authoritative CFS throttle spans per CPU (all victim-owned spans in Facts,
+	// not only cited ones) so cpu relations verify positive unthrottled overlap.
+	allThrottles := map[uint32][]diagnose.Span{}
+	for _, e := range r.Evidence {
+		if e.Metric == diagnose.CFSThrottleSpan && e.Object.CPU != nil && victimOwned(r.Victim, e.Object) {
+			allThrottles[*e.Object.CPU] = append(allThrottles[*e.Object.CPU], e.Window)
+		}
+	}
+	for cpu, spans := range allThrottles {
+		allThrottles[cpu] = spanUnion(spans)
+	}
+
+	var scopes []diagnose.Span
+	if r.Ruleset == diagnose.Ruleset {
+		var baseUS int64
+		for _, e := range r.Evidence {
+			if e.Metric == diagnose.Baseline && victimOwned(r.Victim, e.Object) {
+				baseUS = e.Value
+				break
+			}
+		}
+		for _, e := range r.Evidence {
+			if e.Metric == diagnose.Request && victimOwned(r.Victim, e.Object) &&
+				e.Window.EndUS > r.Window.StartUS && e.Window.EndUS <= r.Window.EndUS {
+				if baseUS > 0 {
+					delta := e.Value - baseUS
+					if delta > baseUS && delta > 1000 {
+						scopes = append(scopes, e.Window)
+					}
+				}
+			}
+		}
+	}
+	if len(scopes) == 0 {
+		scopes = []diagnose.Span{r.Window}
+	}
+
+	seen := map[string]bool{}
+	var out []evidenceRelation
+	addRel := func(chain string, ids ...string) {
+		key := chain + "\x00" + strings.Join(ids, "\x00")
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		cp := make([]string, len(ids))
+		copy(cp, ids)
+		out = append(out, evidenceRelation{Chain: chain, IDs: cp})
+	}
+
+	for _, sc := range scopes {
+		var waits, runs, throttles, preads, sleeps, blocks []diagnose.Evidence
+		for _, e := range r.Evidence {
+			if !cited[e.ID] {
+				continue
+			}
+			ov := spanIntersect(sc, e.Window)
+			if ov.StartUS >= ov.EndUS {
+				continue
+			}
+			switch e.Metric {
+			case diagnose.WakeWait, diagnose.PreemptWait:
+				if victimOwned(r.Victim, e.Object) && e.Object.CPU != nil {
+					waits = append(waits, e)
+				}
+			case diagnose.CPURun:
+				if e.Object.CPU != nil && e.Object.TID != nil && *e.Object.TID != 0 &&
+					(r.Victim.TID == nil || *e.Object.TID != *r.Victim.TID) {
+					runs = append(runs, e)
+				}
+			case diagnose.CFSThrottleSpan:
+				if victimOwned(r.Victim, e.Object) && e.Object.CPU != nil {
+					throttles = append(throttles, e)
+				}
+			case diagnose.Pread:
+				if victimOwned(r.Victim, e.Object) {
+					preads = append(preads, e)
+				}
+			case diagnose.Sleep:
+				if victimOwned(r.Victim, e.Object) {
+					sleeps = append(sleeps, e)
+				}
+			case diagnose.Block:
+				if victimOwned(r.Victim, e.Object) && e.Peer != nil && e.Peer.Device != "" {
+					blocks = append(blocks, e)
+				}
+			case diagnose.Futex:
+				if victimOwned(r.Victim, e.Object) {
+					addRel("futex", e.ID)
+				}
+			case diagnose.Reclaim:
+				if victimOwned(r.Victim, e.Object) {
+					addRel("reclaim", e.ID)
+				}
+			default:
+				if strings.HasPrefix(e.Metric, diagnose.SyscallPrefix) && len(e.Metric) > len(diagnose.SyscallPrefix) && victimOwned(r.Victim, e.Object) {
+					addRel(e.Metric, e.ID)
+				}
+			}
+		}
+
+		for _, w := range waits {
+			wCPU := *w.Object.CPU
+			wSpan := spanIntersect(sc, w.Window)
+			for _, t := range throttles {
+				if *t.Object.CPU != wCPU {
+					continue
+				}
+				if ov := spanIntersect(wSpan, t.Window); ov.StartUS < ov.EndUS {
+					addRel("cgroup_throttle", w.ID, t.ID)
+				}
+			}
+			for _, run := range runs {
+				if *run.Object.CPU != wCPU {
+					continue
+				}
+				if ov := spanIntersect(wSpan, run.Window); spanResidualPositive(ov, allThrottles[wCPU]) {
+					addRel("cpu", w.ID, run.ID)
+				}
+			}
+		}
+
+		for _, rd := range preads {
+			for _, blk := range blocks {
+				if rd.Window.StartUS > blk.Window.StartUS || blk.Window.EndUS > rd.Window.EndUS {
+					continue
+				}
+				rb := spanIntersect(sc, spanIntersect(rd.Window, blk.Window))
+				if rb.StartUS >= rb.EndUS {
+					continue
+				}
+				hasSleep := false
+				for _, sl := range sleeps {
+					if ov := spanIntersect(rb, sl.Window); ov.StartUS < ov.EndUS {
+						hasSleep = true
+						addRel("io", sl.ID, blk.ID)
+					}
+				}
+				if hasSleep {
+					addRel("io", rd.ID, blk.ID)
+				}
+			}
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Chain != out[j].Chain {
+			return out[i].Chain < out[j].Chain
+		}
+		return strings.Join(out[i].IDs, ",") < strings.Join(out[j].IDs, ",")
+	})
+	return out
+}
+
 func buildVerdict(c CaseInput) verdictView {
 	r := c.Report
 	return verdictView{
@@ -495,6 +741,7 @@ func buildVerdict(c CaseInput) verdictView {
 		EvidenceIDs:        r.EvidenceIDs,
 		Reasons:            r.Reasons,
 		RequiredRoles:      requiredRolesFor(r),
+		ValidRelations:     computeValidRelations(r),
 		DegradedScopes:     degradedScopes(r),
 		CauseStackCoverage: computeCauseStackCoverage(r),
 		WindowDurations:    r.WindowDurations,

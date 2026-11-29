@@ -725,44 +725,67 @@ function computeEvidenceScore(v, algoMatchesTruth) {
     }
     return { score: 0, detail: `需勾选导致拒判的关键受损质量域（${Array.from(degraded).join(', ')}），勾选健康或无关域不得分 → 0/50` };
   }
-  if (roles.includes('multiple_causes')) {
-    const evSet = new Set(v.evidence_ids || []);
-    const pickedRoles = new Set();
-    const pickedSyscalls = new Set();
-    let invalidPicks = 0;
-    state.pickedEvidence.forEach((metric, id) => {
-      if (evSet.has(id)) {
-        pickedRoles.add(roleForMetric(metric));
-        if (metric && metric.startsWith('syscall:')) pickedSyscalls.add(metric);
-      } else {
-        invalidPicks++;
-      }
-    });
-    const completeChains = new Set();
-    if (pickedRoles.has('runnable') && pickedRoles.has('cpu_run')) completeChains.add('cpu');
-    if (pickedRoles.has('runnable') && pickedRoles.has('cfs_throttle_span')) completeChains.add('cgroup_throttle');
-    if (pickedRoles.has('pread_or_sleep') && pickedRoles.has('block_io')) completeChains.add('io');
-    if (pickedRoles.has('futex_sleep')) completeChains.add('futex');
-    pickedSyscalls.forEach(sc => completeChains.add(sc));
-    if (pickedRoles.has('reclaim')) completeChains.add('reclaim');
-    const ok = completeChains.size >= 2 && invalidPicks === 0;
-    return {
-      score: ok ? 50 : 0,
-      detail: ok
-        ? `已勾选 ${completeChains.size} 条完整独立冲突原因链（${Array.from(completeChains).join(' + ')}）→ 50/50`
-        : `多因拒判需至少勾选 2 条完整独立原因链（当前仅满足 ${completeChains.size} 条：${Array.from(completeChains).join(', ') || '无'}）→ 0/50`
-    };
-  }
   const evSet = new Set(v.evidence_ids || []);
+  const pickedValidIDs = new Set();
   const matchedRoles = new Set();
   let invalidPicks = 0;
   state.pickedEvidence.forEach((metric, id) => {
-    if (!evSet.has(id)) {
+    if (evSet.has(id)) {
+      pickedValidIDs.add(id);
+      matchedRoles.add(roleForMetric(metric));
+    } else {
       invalidPicks++;
-      return;
     }
-    matchedRoles.add(roleForMetric(metric));
   });
+  const matchedChains = new Set();
+  (v.valid_relations || []).forEach(rel => {
+    if (rel.ids && rel.ids.length > 0 && rel.ids.every(id => pickedValidIDs.has(id))) {
+      matchedChains.add(rel.chain);
+    }
+  });
+
+  if (roles.includes('multiple_causes')) {
+    const ok = matchedChains.size >= 2 && invalidPicks === 0;
+    return {
+      score: ok ? 50 : 0,
+      detail: ok
+        ? `已勾选 ${matchedChains.size} 条有效重叠冲突原因链（${Array.from(matchedChains).join(' + ')}）→ 50/50`
+        : `多因拒判需勾选至少 2 条真正区间重叠/配对的独立原因链且不含无关证据（当前仅满足 ${matchedChains.size} 条：${Array.from(matchedChains).join(', ') || '无'}，无关勾选 ${invalidPicks} 项）→ 0/50`
+    };
+  }
+
+  let requiredChain = null;
+  let extraRoles = [];
+  if (roles.includes('runnable') && roles.includes('cfs_throttle_span')) {
+    requiredChain = 'cgroup_throttle';
+    extraRoles = roles.filter(r => r !== 'runnable' && r !== 'cfs_throttle_span');
+  } else if (roles.includes('runnable') && roles.includes('cpu_run')) {
+    requiredChain = 'cpu';
+    extraRoles = roles.filter(r => r !== 'runnable' && r !== 'cpu_run');
+  } else if (roles.includes('pread_or_sleep') && roles.includes('block_io')) {
+    requiredChain = 'io';
+    extraRoles = roles.filter(r => r !== 'pread_or_sleep' && r !== 'block_io');
+  }
+
+  if (requiredChain) {
+    if (!matchedChains.has(requiredChain)) {
+      return {
+        score: 0,
+        detail: `所选证据未构成有效的 ${requiredChain} 同核重叠/配对关系（仅角色吻合但区间不相交或已被 CFS 节流覆盖不得分）→ 0/50`
+      };
+    }
+    const totalUnits = 1 + extraRoles.length;
+    let hitUnits = 1;
+    extraRoles.forEach(r => { if (matchedRoles.has(r)) hitUnits++; });
+    const rawScore = Math.round((hitUnits / totalUnits) * 50);
+    const penalty = Math.min(rawScore, invalidPicks * 10);
+    const finalScore = Math.max(0, rawScore - penalty);
+    return {
+      score: finalScore,
+      detail: `有效 ${requiredChain} 配对关系已命中${extraRoles.length ? `，附加混淆证据 ${hitUnits - 1}/${extraRoles.length}` : ''}，无关勾选扣 ${penalty} 分 → ${finalScore}/50`
+    };
+  }
+
   let hitRoles = 0;
   roles.forEach(r => { if (matchedRoles.has(r) || (r === 'any_evidence' && matchedRoles.size > 0)) hitRoles++; });
   const rawScore = Math.round((hitRoles / roles.length) * 50);
