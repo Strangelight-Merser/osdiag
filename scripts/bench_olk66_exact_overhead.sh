@@ -12,6 +12,7 @@ bin="dist/osdiag-linux-$arch"
 [[ $(uname -r) == 6.6.0.osdiag* ]] || { echo "requires patched 6.6.0.osdiag kernel" >&2; exit 1; }
 [[ $(stat -fc %T /sys/fs/cgroup) == "cgroup2fs" ]] || { echo "cgroup v2 required" >&2; exit 1; }
 
+mkdir -p build
 tmp=$(mktemp -d build/olk66-exact-overhead.XXXXXX)
 cg=$(mktemp -d /sys/fs/cgroup/osdiag-ovh.XXXXXX)
 target= peer= client= obs=

@@ -33,12 +33,12 @@
 
 ## 二、`pre-v5.1` 历史压缩归档（保留原件 + 版本重算说明）
 
-以下压缩归档保留了采集当时（`v5.1` 引入新 `window_durations` 字段与 `runnable` 全量扣减之前）的完整现场输出，**未篡改原包内容**。使用当前 `v5.1+` 引擎重算时，全部 `Facts` 逐字节不变，差异严格限定在下表范围：
+以下压缩归档保留了采集当时（`v5.1` 引入 `runnable` 全量扣减规则更新部分 `window_durations` 数值之前）的完整现场输出，**未篡改原包内容**。使用当前 `v5.1+` 引擎重算时，全部 `Facts` 逐字节不变，差异严格限定在下表范围：
 
-| 归档路径 | 采集版本 | `Facts` 差异 | `window_durations` 变化行数 | 裁定变化行数 | 具体说明 |
+| 归档路径 | 采集版本 | `Facts` 差异 | 仅 `window_durations` 变化行数 | 裁定变化行数 | 具体说明 |
 |---|---|---:|---:|---:|---|
 | `testdata/recordings/stress_recovery.jsonl.gz` | `pre-v5.1` | 0 | 5（第 1、2、7、8、9 行） | 0 | 9 窗裁定完全一致（1–2、7–9 `slow_syscall`，3–6 `lost_events`）。原文件 SHA-256：`25a1c8ab9c89dbdb9c44ac6372ad1aa9cc485f4011df0a53ec616be4abce8161`；`v5.1+` replay 输出 SHA-256：`c9680e32f6b596004b3d55b3cf28fb29928f9752f5f74a382ca88728f9099a6f`。 |
-| `testdata/recordings/redis_quota25_mixed_run.tar.gz` | `pre-v5.1` | 0 | 0 | 3（`all` 第 22–24 行） | `v5.1` 从独立 `slow_syscall` 中扣除全部已知 `runnable` 后，`all` 第 22–24 行（25% 纯配额下无精确 CFS 探针的阶段）从旧版误报 `slow_syscall` 修正为保守拒判 `insufficient_coverage`；与刷新后的平铺 `redis_intervention.jsonl` 第 22–24 行一致。 |
+| `testdata/recordings/redis_quota25_mixed_run.tar.gz` | `pre-v5.1` | 0 | 0 | 3（`all` 第 22–24 行） | `v5.1` 从独立 `slow_syscall` 中扣除全部已知 `runnable` 后，`all` 第 22–24 行（15% 纯配额阶段，`cpu_max = "15000 100000"`，无精确 CFS 探针）从旧版误报 `slow_syscall` 修正为保守拒判 `insufficient_coverage`（同步更新对应派生时长与引用）；与刷新后的平铺 `redis_intervention.jsonl` 第 22–24 行一致。 |
 | `testdata/evaluation/linuxkit-arm64.tar.gz` | `pre-v5.1` | 0 | 8（`cache.jsonl` 4 行、`low_python.jsonl` 4 行） | 0 | 全部 19 个计分样本裁定与混淆矩阵完全不变。 |
 | `testdata/evaluation/openeuler66-arm64-evidence.tar.gz` | `pre-v5.1` | 0 | 3（`external-sleep.jsonl` 3 行） | 0 | 全部裁定不变；`cgroup-control.jsonl` 8 行逐字节一致。 |
 | `testdata/evaluation/openeuler66-amd64-evidence.tar.gz` | `pre-v5.1` | 0 | 3（`external-sleep.jsonl` 3 行） | 0 | 全部裁定不变；`cgroup-control.jsonl` 8 行逐字节一致。 |

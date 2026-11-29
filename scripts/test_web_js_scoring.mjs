@@ -23,8 +23,20 @@ const runner = new Function('state', 'v', 'algoMatchesTruth', `
 
 const input = fs.readFileSync(0, 'utf8').trim();
 const cases = JSON.parse(input);
+if (!Array.isArray(cases) || cases.length === 0) {
+  console.error('FAIL: expected a non-empty array of scoring cases');
+  process.exit(1);
+}
 let passed = 0;
 for (const tc of cases) {
+  if (typeof tc?.name !== 'string' || !tc.name.trim()) {
+    console.error(`FAIL: case ${passed + 1} is missing a name`);
+    process.exit(1);
+  }
+  if (tc.want_score == null) {
+    console.error(`FAIL [${tc.name}]: missing want_score`);
+    process.exit(1);
+  }
   const state = {
     pickedEvidence: new Map(Object.entries(tc.picked_evidence || {})),
     pickedQuality: new Set(tc.picked_quality || []),

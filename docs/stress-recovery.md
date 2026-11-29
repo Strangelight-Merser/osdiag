@@ -15,7 +15,7 @@
 | 8 | 无 | `attributed / slow_syscall` |
 | 9 | 无 | `attributed / slow_syscall` |
 
-解压现场录制后核验原始 `Facts` 与 9 窗裁定（第 1–2、7–9 窗 `slow_syscall`，第 3–6 窗 `lost_events`）完全一致。原始归档记录于 `v5.1` 之前（`window_durations` 尚未纳入新字段），其原文件 SHA-256 为 `25a1c8ab9c89dbdb9c44ac6372ad1aa9cc485f4011df0a53ec616be4abce8161`；使用当前 `v5.1+` 引擎执行 `osdiag replay --format jsonl` 重算时，仅第 1、2、7、8、9 行的派生字段 `window_durations` 更新，输出 SHA-256 为 `c9680e32f6b596004b3d55b3cf28fb29928f9752f5f74a382ca88728f9099a6f`（全部 9 行原始 `Facts` 逐字节不变，版本化对照表见 [ARCHIVE-MANIFEST.md](../testdata/ARCHIVE-MANIFEST.md)）。
+解压现场录制后核验原始 `Facts` 与 9 窗裁定（第 1–2、7–9 窗 `slow_syscall`，第 3–6 窗 `lost_events`）完全一致。该归档生成于 `runnable` 全量扣减规则引入之前，原文件 SHA-256 为 `25a1c8ab9c89dbdb9c44ac6372ad1aa9cc485f4011df0a53ec616be4abce8161`；使用当前 `v5.1+` 引擎执行 `osdiag replay --format jsonl` 重算时，仅更新第 1、2、7、8、9 行的 `window_durations` 数值，输出 SHA-256 为 `c9680e32f6b596004b3d55b3cf28fb29928f9752f5f74a382ca88728f9099a6f`（全部 9 行原始 `Facts` 逐字节不变，版本化对照表见 [ARCHIVE-MANIFEST.md](../testdata/ARCHIVE-MANIFEST.md)）。
 <!-- stress-result:end -->
 
 压力期调度探针未能交付全部事件，报告保留实际计数并撤回唯一归因。停压后的过渡窗可能仍含积压事件。验收要求最后连续两窗恢复慢调用归因且上述质量计数全部清零，整个过程无需重启采集器。退出后逐项比较 bpftool 的 prog、map、link ID 集合，新增和消失的 ID 均为零。本次检验覆盖九秒内的降级、恢复和 BPF 对象释放，长期堆内存趋势需要更长的观测期。

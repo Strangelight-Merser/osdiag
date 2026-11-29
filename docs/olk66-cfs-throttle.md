@@ -18,7 +18,7 @@
   - 在 `throttle_cfs_rq()` 完成 `cfs_rq->throttled = 1` 与 `cfs_rq->throttled_clock` 更新后，用静态分支 `trace_sched_cfs_throttle_enabled()` 保护发射节流事件（未挂载时为 `NOP`）；
   - 在 `unthrottle_cfs_rq()` 跳过 openEuler 独立的 `CONFIG_QOS_SCHED`（`QOS_THROTTLED`）路径并释放 `cfs_b->lock` 后发射解除节流事件，保证与 `throttle_cfs_rq()` 严格 1:1 配对；
   - `cfs_rq_cgroup_id()` 在 `#ifdef CONFIG_CGROUPS` 下返回 `cgroup_id(cfs_rq->tg->css.cgroup)`。
-- **成员归属与迁组保护（无需扩充内核补丁）**：采集器同时挂载内核已有的 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`），按 `target_tid` 与 `cfs_target_tgid`（处理 `threadgroup=true` 整进程迁移）记录窗内及边界迁组计数，并在每条 `cfs_throttle_span` 证据中保留 `object.cgroup_id`。即使目标线程在窗口内发生 `A→B→A` 往返迁组（起止端点均为 `A`），也会将 `cgroup` 质量域标为 `unavailable / cgroup_membership_changed`（附窗口迁组增量 `migrations`）并拒判 `cgroup_unverified`；若迁组落在窗口 cutoff 边界，collector 边界保护会将相邻两窗保守拒判为 `quality_unavailable`。
+- **成员归属与迁组保护（无需扩充内核补丁）**：采集器同时挂载内核已有的 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`），按 `target_tid` 与 `cfs_target_tgid`（处理 `threadgroup=true` 整进程迁移）记录窗内及边界迁组计数，并在每条 `cfs_throttle_span` 证据中保留 `object.cgroup_id`。即使目标线程在窗口内发生 `A→B→A` 往返迁组（起止端点均为 `A`），也会将 `cgroup` 质量域标为 `unavailable / cgroup_membership_changed`（附窗口迁组增量 `migrations`）并拒判 `cgroup_unverified`；cutoff 边界内发生迁组时，相邻两窗均保守拒判，报告原因按首个失败域为 `cgroup_unverified` 或 `quality_unavailable`。
   - 真实 `6.6.0.osdiag` 往返迁组复现脚本与归档：[scripts/verify_olk66_aba_migration.sh](../scripts/verify_olk66_aba_migration.sh)、[olk66_aba_migration.jsonl](../testdata/recordings/olk66_aba_migration.jsonl)（目标 TGID 1795 / 非主线程 TID 1806；窗 2 记录 `migrations: 2` 准确拒判 `cgroup_unverified`，原始节流证据保留 `cgroup_id: 2936`；窗 3 恢复 `multiple_supported_causes`，CFS 449,334 µs + CPU 369,974 µs）。
 
 ## 3. 双模式自动适配与同一窗口三项分解

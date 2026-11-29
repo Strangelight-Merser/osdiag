@@ -407,72 +407,85 @@ func TestEmbeddedJSScoringViaNode(t *testing.T) {
 
 	// 1. Live patched openEuler 6.6.0.osdiag counterexamples (B, C, D)
 	archive := filepath.Join("..", "..", "testdata", "evaluation", "olk66-cfs-throttle-ab-arm64.tar.gz")
-	if _, err := os.Stat(archive); err == nil {
-		tmp := t.TempDir()
-		for _, tc := range []struct {
-			label      string
-			entry      string
-			rowIdx     int
-			wantChains int
-		}{
-			{"patched_B", "patched/B_pure_quota25.jsonl", 1, 1},
-			{"patched_C", "patched/C_mixed_quota10_both.jsonl", 1, 2},
-			{"patched_D", "patched/D_mixed_quota5_heavy.jsonl", 1, 2},
-		} {
-			data := readTarEntry(t, archive, tc.entry)
-			p := filepath.Join(tmp, filepath.Base(tc.entry))
-			if err := os.WriteFile(p, data, 0600); err != nil {
-				t.Fatal(err)
+	tmp := t.TempDir()
+	for _, tc := range []struct {
+		label      string
+		entry      string
+		rowIdx     int
+		wantChains int
+	}{
+		{"patched_B", "patched/B_pure_quota25.jsonl", 1, 1},
+		{"patched_C", "patched/C_mixed_quota10_both.jsonl", 1, 2},
+		{"patched_D", "patched/D_mixed_quota5_heavy.jsonl", 1, 2},
+	} {
+		data := readTarEntry(t, archive, tc.entry)
+		p := filepath.Join(tmp, filepath.Base(tc.entry))
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadFiles([]string{p}, false, "", nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.entry, err)
+		}
+		if len(loaded) <= tc.rowIdx {
+			t.Fatalf("%s: need row %d, got %d rows", tc.entry, tc.rowIdx+1, len(loaded))
+		}
+		rep := loaded[tc.rowIdx].Report
+		v := buildVerdict(loaded[tc.rowIdx])
+		byID := make(map[string]diagnose.Evidence, len(rep.Evidence))
+		for _, e := range rep.Evidence {
+			byID[e.ID] = e
+		}
+		var wOv, tID, wDisjoint, wCPU, rCPU string
+		for _, rel := range v.ValidRelations {
+			if rel.Chain == "cgroup_throttle" && wOv == "" && len(rel.IDs) == 2 {
+				wOv, tID = rel.IDs[0], rel.IDs[1]
 			}
-			loaded, err := LoadFiles([]string{p}, false, "", nil, false)
-			if err != nil {
-				t.Fatalf("%s: %v", tc.entry, err)
+			if rel.Chain == "cpu" && wCPU == "" && len(rel.IDs) == 2 {
+				wCPU, rCPU = rel.IDs[0], rel.IDs[1]
 			}
-			rep := loaded[tc.rowIdx].Report
-			v := buildVerdict(loaded[tc.rowIdx])
-			byID := make(map[string]diagnose.Evidence, len(rep.Evidence))
-			for _, e := range rep.Evidence {
-				byID[e.ID] = e
+		}
+		if wOv == "" || tID == "" {
+			t.Fatalf("%s: missing cgroup throttle IDs: wOv=%q tID=%q", tc.entry, wOv, tID)
+		}
+		if tc.wantChains == 1 {
+			tSpan := byID[tID].Window
+			for _, id := range v.EvidenceIDs {
+				e := byID[id]
+				if (e.Metric == diagnose.WakeWait || e.Metric == diagnose.PreemptWait) &&
+					spanIntersect(e.Window, tSpan).StartUS >= spanIntersect(e.Window, tSpan).EndUS {
+					wDisjoint = id
+					break
+				}
 			}
-			var wOv, tID, wDisjoint, wCPU, rCPU string
+			if wDisjoint == "" {
+				t.Fatalf("%s: missing disjoint runnable ID for %s", tc.entry, tID)
+			}
+			jsCases = append(jsCases,
+				jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID), WantScore: 0},
+				jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID, wOv), WantScore: 50},
+			)
+		} else {
+			if wCPU == "" || rCPU == "" {
+				t.Fatalf("%s: missing CPU relation IDs: wCPU=%q rCPU=%q", tc.entry, wCPU, rCPU)
+			}
+			var tDisjoint, wOvForDisjoint string
 			for _, rel := range v.ValidRelations {
-				if rel.Chain == "cgroup_throttle" && wOv == "" && len(rel.IDs) == 2 {
-					wOv, tID = rel.IDs[0], rel.IDs[1]
+				if rel.Chain != "cgroup_throttle" || len(rel.IDs) != 2 {
+					continue
 				}
-				if rel.Chain == "cpu" && wCPU == "" && len(rel.IDs) == 2 {
-					wCPU, rCPU = rel.IDs[0], rel.IDs[1]
+				if spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).StartUS >= spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).EndUS {
+					wOvForDisjoint, tDisjoint = rel.IDs[0], rel.IDs[1]
+					break
 				}
 			}
-			if tc.wantChains == 1 {
-				tSpan := byID[tID].Window
-				for _, id := range v.EvidenceIDs {
-					e := byID[id]
-					if (e.Metric == diagnose.WakeWait || e.Metric == diagnose.PreemptWait) &&
-						spanIntersect(e.Window, tSpan).StartUS >= spanIntersect(e.Window, tSpan).EndUS {
-						wDisjoint = id
-						break
-					}
-				}
-				jsCases = append(jsCases,
-					jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID), WantScore: 0},
-					jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wDisjoint, tID, wOv), WantScore: 50},
-				)
-			} else {
-				var tDisjoint, wOvForDisjoint string
-				for _, rel := range v.ValidRelations {
-					if rel.Chain != "cgroup_throttle" || len(rel.IDs) != 2 {
-						continue
-					}
-					if spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).StartUS >= spanIntersect(byID[wCPU].Window, byID[rel.IDs[1]].Window).EndUS {
-						wOvForDisjoint, tDisjoint = rel.IDs[0], rel.IDs[1]
-						break
-					}
-				}
-				jsCases = append(jsCases,
-					jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint), WantScore: 0},
-					jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint, wOvForDisjoint), WantScore: 50},
-				)
+			if tDisjoint == "" || wOvForDisjoint == "" {
+				t.Fatalf("%s: missing disjoint throttle relation IDs: tDisjoint=%q wOvForDisjoint=%q", tc.entry, tDisjoint, wOvForDisjoint)
 			}
+			jsCases = append(jsCases,
+				jsScoreCase{Name: tc.label + "_disjoint_0", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint), WantScore: 0},
+				jsScoreCase{Name: tc.label + "_partner_50", Verdict: v, PickedEvidence: pickMap(rep, wCPU, rCPU, tDisjoint, wOvForDisjoint), WantScore: 50},
+			)
 		}
 	}
 
@@ -504,36 +517,42 @@ func TestEmbeddedJSScoringViaNode(t *testing.T) {
 
 	// 3. cgroup_confounded.jsonl row 7 (index 6): CPU relation + quota + IRQ
 	cgPath := filepath.Join("..", "..", "testdata", "recordings", "cgroup_confounded.jsonl")
-	if loaded, err := LoadFiles([]string{cgPath}, false, "", nil, false); err == nil && len(loaded) >= 7 {
-		rep := loaded[6].Report
-		v := buildVerdict(loaded[6])
-		var wID, rID, cgID, irqID string
-		for _, rel := range v.ValidRelations {
-			if rel.Chain == "cpu" && len(rel.IDs) == 2 {
-				wID, rID = rel.IDs[0], rel.IDs[1]
-				break
-			}
-		}
-		for _, id := range v.EvidenceIDs {
-			for _, e := range rep.Evidence {
-				if e.ID != id {
-					continue
-				}
-				if e.Metric == diagnose.CgroupThrottled && cgID == "" {
-					cgID = id
-				}
-				if e.Metric == diagnose.IRQTime && irqID == "" {
-					irqID = id
-				}
-			}
-		}
-		if wID != "" && rID != "" && cgID != "" && irqID != "" {
-			jsCases = append(jsCases,
-				jsScoreCase{Name: "cgroup_confounded_missing_irq_33", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID), WantScore: 33},
-				jsScoreCase{Name: "cgroup_confounded_full_50", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID, irqID), WantScore: 50},
-			)
+	loaded, err := LoadFiles([]string{cgPath}, false, "", nil, false)
+	if err != nil {
+		t.Fatalf("%s: %v", cgPath, err)
+	}
+	if len(loaded) < 7 {
+		t.Fatalf("%s: need row 7, got %d rows", cgPath, len(loaded))
+	}
+	rep := loaded[6].Report
+	v := buildVerdict(loaded[6])
+	var wID, rID, cgID, irqID string
+	for _, rel := range v.ValidRelations {
+		if rel.Chain == "cpu" && len(rel.IDs) == 2 {
+			wID, rID = rel.IDs[0], rel.IDs[1]
+			break
 		}
 	}
+	for _, id := range v.EvidenceIDs {
+		for _, e := range rep.Evidence {
+			if e.ID != id {
+				continue
+			}
+			if e.Metric == diagnose.CgroupThrottled && cgID == "" {
+				cgID = id
+			}
+			if e.Metric == diagnose.IRQTime && irqID == "" {
+				irqID = id
+			}
+		}
+	}
+	if wID == "" || rID == "" || cgID == "" || irqID == "" {
+		t.Fatalf("%s row 7: missing evidence IDs: wID=%q rID=%q cgID=%q irqID=%q", cgPath, wID, rID, cgID, irqID)
+	}
+	jsCases = append(jsCases,
+		jsScoreCase{Name: "cgroup_confounded_missing_irq_33", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID), WantScore: 33},
+		jsScoreCase{Name: "cgroup_confounded_full_50", Verdict: v, PickedEvidence: pickMap(rep, wID, rID, cgID, irqID), WantScore: 50},
+	)
 
 	// 4. Dual unavailable (sched + cgroup) & optional stack cannot substitute core rejection scope
 	qualRep := diagnose.Decide(diagnose.Facts{
@@ -555,6 +574,27 @@ func TestEmbeddedJSScoringViaNode(t *testing.T) {
 		jsScoreCase{Name: "quality_only_stack_0", Verdict: vQual, PickedQuality: []string{"stack"}, WantScore: 0},
 		jsScoreCase{Name: "quality_core_sched_50", Verdict: vQual, PickedQuality: []string{"sched"}, WantScore: 50},
 	)
+
+	requiredNames := []string{
+		"patched_B_disjoint_0", "patched_B_partner_50",
+		"patched_C_disjoint_0", "patched_C_partner_50",
+		"patched_D_disjoint_0", "patched_D_partner_50",
+		"multi_syscall_one_0", "multi_syscall_both_50",
+		"cgroup_confounded_missing_irq_33", "cgroup_confounded_full_50",
+		"quality_only_cgroup_0", "quality_only_stack_0", "quality_core_sched_50",
+	}
+	if len(jsCases) != len(requiredNames) {
+		t.Fatalf("got %d JS scoring cases, want %d", len(jsCases), len(requiredNames))
+	}
+	seen := make(map[string]bool, len(jsCases))
+	for _, tc := range jsCases {
+		seen[tc.Name] = true
+	}
+	for _, name := range requiredNames {
+		if !seen[name] {
+			t.Fatalf("missing required JS scoring case %q", name)
+		}
+	}
 
 	payload, err := json.Marshal(jsCases)
 	if err != nil {

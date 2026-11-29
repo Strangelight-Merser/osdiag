@@ -157,7 +157,7 @@ CPU、块读、回收、futex 与 syscall 的所有权及同核交集要求沿�
 
 当目标内核包含 `kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch` 暴露的 `sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle` 静态 tracepoint，且支持 `cgroup:cgroup_attach_task` 成员变更跟踪时，`osdiag` 自动进入精确模式（`doctor.cfs_throttle == "available"`）；原版内核缺少这两个事件时自动回退（`fallback`），不产生 `cfs_throttle` 质量域。精确模式仅适用于受 CFS 带宽控制（`SCHED_NORMAL`/`SCHED_BATCH`）约束的线程。
 
-- **成员归属证明（防窗内 `A→B→A` 误归因）**：采集器在挂载前将目标线程叶组及所有可见祖先组的 cgroup2fs inode 写入 `target_cgroups`，并同步挂载 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`）记录目标线程或所属线程组（`threadgroup=true`）的迁组计数。只要窗口内发生迁组（即使起止端点均为同一组 `A`），`cgroup` 质量域标为 `unavailable / cgroup_membership_changed`（并记录窗口迁组增量 `migrations`），核心拒判 `cgroup_unverified`；若迁组恰好落在窗口 cutoff 边界读取区间内，collector 边界保护还会将相邻两窗保守拒判为 `quality_unavailable`。每条 `cfs_throttle_span` 证据通过 `object.cgroup_id` 保留原始被限组 ID 以便事后审计。
+- **成员归属证明（防窗内 `A→B→A` 误归因）**：采集器在挂载前将目标线程叶组及所有可见祖先组的 cgroup2fs inode 写入 `target_cgroups`，并同步挂载 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`）记录目标线程或所属线程组（`threadgroup=true`）的迁组计数。只要窗口内发生迁组（即使起止端点均为同一组 `A`），`cgroup` 质量域标为 `unavailable / cgroup_membership_changed`（并记录窗口迁组增量 `migrations`），核心拒判 `cgroup_unverified`；cutoff 边界内发生迁组时，相邻两窗均保守拒判，报告原因按首个失败域为 `cgroup_unverified` 或 `quality_unavailable`。每条 `cfs_throttle_span` 证据通过 `object.cgroup_id` 保留原始被限组 ID 以便事后审计。
 - **跨窗截断与首窗未知起点边界**：`sched_cfs_unthrottle` 先向 ringbuf 输出 40 字节配对事件再删除 `cfs_open` 条目；窗口 cutoff 后用户态先快照 `cfs_open` 再 `Drain()`，对跨窗节流在本窗补齐 `[max(start, window.start), window.end)` 前缀并在结束窗保留完整配对记录。若挂载前某 `cfs_rq` 已处于节流状态但当时 `nr_running == 0`（挂载后才有任务入队导致 `throttled_clock` 晚于真实节流起点），首窗可能保守计入 `missing_pair` 并拒判，不错误归因。
 - **区间拆分与独立 `slow_syscall` 扣减**：
   - 对目标线程在核 `c` 上的每段 runnable wait `W`，同一窗口内的精确恒等分解为：
