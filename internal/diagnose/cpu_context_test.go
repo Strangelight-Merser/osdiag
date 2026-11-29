@@ -58,6 +58,7 @@ func TestCPUConfoundingBudget(t *testing.T) {
 			f := tc.f
 			obj := f.Victim
 			if tc.metric == IRQTime {
+				f.DataQuality = append(f.DataQuality, Quality{Scope: "cpu_accounting", Status: "ok"})
 				obj = Object{CPU: number(0)}
 			}
 			e := record(&f, tc.metric, obj, f.Window, "fixture:counter")
@@ -87,6 +88,7 @@ func TestIRQStealOccupancy(t *testing.T) {
 
 func TestTickResolutionBoundsUnreportedFractions(t *testing.T) {
 	f := tailCompetition(10000)
+	f.DataQuality = append(f.DataQuality, Quality{Scope: "cpu_accounting", Status: "ok"})
 	e := record(&f, IRQTime, Object{CPU: number(0)}, f.Window, "fixture:ticks")
 	e.Value, e.TickUS = 0, 10000
 	check(t, f, "insufficient_evidence", "irq_steal_confounded")
@@ -95,6 +97,7 @@ func TestTickResolutionBoundsUnreportedFractions(t *testing.T) {
 func TestCombinedUnlocatedBudgets(t *testing.T) {
 	f := windowCompetition(300000)
 	record(&f, CgroupThrottled, f.Victim, f.Window, "fixture:quota").Value = 60000
+	f.DataQuality = append(f.DataQuality, Quality{Scope: "cpu_accounting", Status: "ok"})
 	record(&f, IRQTime, Object{CPU: number(0)}, f.Window, "fixture:procstat").Value = 40001
 	r := check(t, f, "insufficient_evidence", "cgroup_quota_confounded")
 	for _, e := range f.Evidence {

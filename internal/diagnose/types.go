@@ -122,11 +122,12 @@ type Facts struct {
 type Report struct {
 	WindowDurations []WindowDuration `json:"window_durations,omitempty"`
 	Facts
-	Status         string   `json:"status"` // normal | attributed | insufficient_evidence
-	SuspectedCause *string  `json:"suspected_cause"`
-	RuleID         *string  `json:"rule_id"`
-	EvidenceIDs    []string `json:"evidence_ids"`
-	Reasons        []string `json:"reasons"` // 降级稳定原因码：too_few_requests / unlinked_io / multiple_supported_causes 等
+	Status          string   `json:"status"` // normal | attributed | insufficient_evidence
+	SuspectedCause  *string  `json:"suspected_cause"`
+	RuleID          *string  `json:"rule_id"`
+	EvidenceIDs     []string `json:"evidence_ids"`
+	RejectionScopes []string `json:"rejection_scopes,omitempty"`
+	Reasons         []string `json:"reasons"` // 降级稳定原因码：too_few_requests / unlinked_io / multiple_supported_causes 等
 }
 
 // BlindProjection exposes only the recorded input, including per-scope quality.

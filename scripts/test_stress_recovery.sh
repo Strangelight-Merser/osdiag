@@ -77,7 +77,35 @@ json.dump(rows, open(sys.argv[2], "w"), indent=2)
 ' "$target" "$out/windows" "$peer" "$out/raw.gz"
 for ((i=0;i<40;i++)); do ids > "$out/after"; [[ $(<"$out/before") == "$(<"$out/after")" ]] && break; sleep .05; done
 [[ $(<"$out/before") == "$(<"$out/after")" ]]
-cp "$out/raw.gz" testdata/recordings/stress_recovery.jsonl.gz
+archive=testdata/recordings/stress_recovery.jsonl.gz
+summary=testdata/recordings/stress_recovery.json
+gzip -dc "$out/raw.gz" > "$out/observed.jsonl"
+"$bin" replay --format jsonl "$out/observed.jsonl" > "$out/replayed.jsonl"
+cmp "$out/observed.jsonl" "$out/replayed.jsonl"
+observed_sha=$(sha256sum "$out/observed.jsonl")
+replayed_sha=$(sha256sum "$out/replayed.jsonl")
 jq -n --arg kernel "$(uname -mr)" --slurpfile w "$out/windows" --slurpfile before "$out/before" --slurpfile after "$out/after" \
-    '{kernel:$kernel, windows:$w[0], bpf_before:$before,bpf_after:$after}' > testdata/recordings/stress_recovery.json
-echo 'PASS: live scheduler pressure, degraded refusal, recovery and BPF cleanup'
+    --arg observed "${observed_sha%% *}" --arg replayed "${replayed_sha%% *}" \
+    '{kernel:$kernel, windows:$w[0], bpf_before:$before,bpf_after:$after,
+      replay:{cmp_exit:0, observed_jsonl_sha256:$observed, replayed_jsonl_sha256:$replayed}}' > "$out/summary"
+python3 - "$out/summary" <<'PYDOC'
+import json, sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+rows = ["| 窗口 | 受损域与非零质量计数 | 判定 |", "|---:|---|---|"]
+for i, w in enumerate(result["windows"], 1):
+    errors = "，".join(f"{scope}.{k}={v:,}" for scope, counters in w["errors"].items() for k, v in counters.items())
+    detail = w["cause"] or "，".join(w["reasons"])
+    rows.append(f"| {i} | {errors or '无'} | `{w['status']} / {detail}` |")
+sha = result["replay"]["observed_jsonl_sha256"]
+rows += ["", f"解压现场录制后执行 `osdiag replay --format jsonl`，`cmp` 返回 0。两份 JSONL 的 SHA-256 均为 `{sha}`。"]
+doc = Path("docs/stress-recovery.md")
+start, end = "<!-- stress-result:start -->", "<!-- stress-result:end -->"
+before, block = doc.read_text().split(start)
+_, after = block.split(end)
+doc.write_text(before + start + "\n" + "\n".join(rows) + "\n" + end + after)
+PYDOC
+cp "$out/raw.gz" "$archive"
+cp "$out/summary" "$summary"
+echo "PASS: live pressure, refusal, recovery, BPF cleanup and byte-identical replay (${observed_sha%% *})"

@@ -3,8 +3,8 @@
   "windows": [
     {
       "window": {
-        "start_us": 88104,
-        "end_us": 1098583
+        "start_us": 88450,
+        "end_us": 1089134
       },
       "status": "attributed",
       "cause": "slow_syscall",
@@ -13,8 +13,8 @@
     },
     {
       "window": {
-        "start_us": 1098583,
-        "end_us": 2088934
+        "start_us": 1089134,
+        "end_us": 2093997
       },
       "status": "attributed",
       "cause": "slow_syscall",
@@ -23,8 +23,8 @@
     },
     {
       "window": {
-        "start_us": 2088934,
-        "end_us": 3098320
+        "start_us": 2093997,
+        "end_us": 3093773
       },
       "status": "insufficient_evidence",
       "cause": null,
@@ -33,14 +33,14 @@
       ],
       "errors": {
         "sched": {
-          "lost_events": 959365
+          "lost_events": 979524
         }
       }
     },
     {
       "window": {
-        "start_us": 3098320,
-        "end_us": 4098349
+        "start_us": 3093773,
+        "end_us": 4090974
       },
       "status": "insufficient_evidence",
       "cause": null,
@@ -49,42 +49,20 @@
       ],
       "errors": {
         "sched": {
-          "lost_events": 947842
-        },
-        "stack": {
-          "lost_events": 5
-        },
-        "collector": {
-          "lost_events": 26531
-        }
-      }
-    },
-    {
-      "window": {
-        "start_us": 4098349,
-        "end_us": 5097321
-      },
-      "status": "insufficient_evidence",
-      "cause": null,
-      "reasons": [
-        "lost_events"
-      ],
-      "errors": {
-        "sched": {
-          "lost_events": 982496
+          "lost_events": 931886
         },
         "stack": {
           "lost_events": 4
         },
         "collector": {
-          "lost_events": 3503
+          "lost_events": 26125
         }
       }
     },
     {
       "window": {
-        "start_us": 5097321,
-        "end_us": 6092725
+        "start_us": 4090974,
+        "end_us": 5089740
       },
       "status": "insufficient_evidence",
       "cause": null,
@@ -93,23 +71,48 @@
       ],
       "errors": {
         "sched": {
-          "lost_events": 33383
+          "lost_events": 858266
         },
         "syscall": {
-          "lost_events": 10
+          "lost_events": 5
         },
         "stack": {
-          "lost_events": 2
+          "lost_events": 5
         },
         "collector": {
-          "lost_events": 2611
+          "lost_events": 4795
         }
       }
     },
     {
       "window": {
-        "start_us": 6092725,
-        "end_us": 7098532
+        "start_us": 5089740,
+        "end_us": 6088759
+      },
+      "status": "insufficient_evidence",
+      "cause": null,
+      "reasons": [
+        "lost_events"
+      ],
+      "errors": {
+        "sched": {
+          "lost_events": 77249
+        },
+        "syscall": {
+          "lost_events": 11
+        },
+        "stack": {
+          "lost_events": 2
+        },
+        "collector": {
+          "lost_events": 31527
+        }
+      }
+    },
+    {
+      "window": {
+        "start_us": 6088759,
+        "end_us": 7088737
       },
       "status": "attributed",
       "cause": "slow_syscall",
@@ -118,8 +121,8 @@
     },
     {
       "window": {
-        "start_us": 7098532,
-        "end_us": 8090987
+        "start_us": 7088737,
+        "end_us": 8089150
       },
       "status": "attributed",
       "cause": "slow_syscall",
@@ -128,8 +131,8 @@
     },
     {
       "window": {
-        "start_us": 8090987,
-        "end_us": 9094190
+        "start_us": 8089150,
+        "end_us": 9100509
       },
       "status": "attributed",
       "cause": "slow_syscall",
@@ -142,12 +145,12 @@
       "prog": [
         2,
         3,
-        5,
+        4,
         6,
         7,
         8,
         9,
-        2520
+        111
       ]
     },
     {
@@ -185,12 +188,12 @@
       "prog": [
         2,
         3,
-        5,
+        4,
         6,
         7,
         8,
         9,
-        2520
+        111
       ]
     },
     {
@@ -222,5 +225,10 @@
         8
       ]
     }
-  ]
+  ],
+  "replay": {
+    "cmp_exit": 0,
+    "observed_jsonl_sha256": "25a1c8ab9c89dbdb9c44ac6372ad1aa9cc485f4011df0a53ec616be4abce8161",
+    "replayed_jsonl_sha256": "25a1c8ab9c89dbdb9c44ac6372ad1aa9cc485f4011df0a53ec616be4abce8161"
+  }
 }

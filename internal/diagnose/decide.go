@@ -1,6 +1,7 @@
 package diagnose
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -37,7 +38,7 @@ func scopeFor(metric string) string {
 	return ""
 }
 
-func qualityReason(f Facts) string {
+func qualityReason(f Facts) (reason string, scopes []string) {
 	required := map[string]bool{"sched": true}
 	if f.Ruleset == Ruleset {
 		required["request"] = true
@@ -55,6 +56,16 @@ func qualityReason(f Facts) string {
 			required[scope] = true
 		}
 	}
+	// Preserve the first rejection reason, collecting every required scope
+	// that independently satisfies that same condition.
+	record := func(code, scope string) {
+		if reason == "" {
+			reason = code
+		}
+		if reason == code && scope != "" {
+			scopes = append(scopes, scope)
+		}
+	}
 	seen := map[string]bool{}
 	for _, q := range f.DataQuality {
 		// Older recordings have no W2 scopes. When an active probe lost
@@ -67,32 +78,35 @@ func qualityReason(f Facts) string {
 			continue
 		}
 		if seen[q.Scope] {
-			return "invalid_data_quality"
+			record("invalid_data_quality", "")
 		}
 		seen[q.Scope] = true
 		if q.Scope == "block" && q.ReadErr != nil && *q.ReadErr > 0 {
-			return "block_read_err"
+			record("block_read_err", "")
 		}
 		if q.Status != "ok" && q.Status != "partial" {
-			return "quality_unavailable"
+			record("quality_unavailable", q.Scope)
 		}
 		if q.LateEvents != nil && *q.LateEvents > 0 {
-			return "late_events"
+			record("late_events", q.Scope)
 		}
 		if q.MapFull != nil && *q.MapFull > 0 {
-			return "map_full"
+			record("map_full", q.Scope)
 		}
 		if q.MissingPair != nil && *q.MissingPair > 0 {
-			return "missing_pair"
+			record("missing_pair", q.Scope)
 		}
 		if q.LostEvents != nil && *q.LostEvents > 0 {
-			return "lost_events"
+			record("lost_events", q.Scope)
 		}
 	}
-	if len(seen) != len(required) {
-		return "quality_unavailable"
+	for scope := range required {
+		if !seen[scope] {
+			record("quality_unavailable", scope)
+		}
 	}
-	return ""
+	sort.Strings(scopes)
+	return reason, slices.Compact(scopes)
 }
 
 type rule struct{ id, cause, detail string }
@@ -259,7 +273,8 @@ func Decide(f Facts) Report {
 		return r.reject("target_exited")
 	}
 	if f.Ruleset == WindowRuleset && f.Victim.TID == nil && f.Victim.TGID != nil && *f.Victim.TGID > 0 {
-		if code := qualityReason(f); code != "" {
+		if code, scopes := qualityReason(f); code != "" {
+			r.RejectionScopes = scopes
 			return r.reject(code)
 		}
 		return r.reject("process_overview")
@@ -267,7 +282,8 @@ func Decide(f Facts) Report {
 	if f.Victim.TID == nil || *f.Victim.TID == 0 {
 		return r.reject("unknown_victim")
 	}
-	if code := qualityReason(f); code != "" {
+	if code, scopes := qualityReason(f); code != "" {
+		r.RejectionScopes = scopes
 		return r.reject(code)
 	}
 	var base *Evidence

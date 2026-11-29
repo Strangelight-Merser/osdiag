@@ -1,7 +1,7 @@
 FROM openeuler/openeuler:24.03-lts
 RUN sed -i 's|https://repo.openeuler.org/openEuler-|https://repo.huaweicloud.com/openeuler/openEuler-|g;/^metalink=/d;s|^gpgkey=.*|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler|' /etc/yum.repos.d/openEuler.repo \
     && dnf --disablerepo='*' --enablerepo=OS,everything --setopt=max_parallel_downloads=10 install -y \
-       clang llvm bpftool libbpf-devel golang make jq binutils util-linux \
+       clang llvm bpftool libbpf-devel golang make jq binutils util-linux diffutils \
     && dnf clean all
 ENV GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
 WORKDIR /src

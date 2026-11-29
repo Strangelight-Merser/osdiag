@@ -139,6 +139,7 @@ func TestFrozenValidationMatrix(t *testing.T) {
 		f := windowCompetition(300000)
 		obj := f.Victim
 		if tc.metric == IRQTime {
+			f.DataQuality = append(f.DataQuality, Quality{Scope: "cpu_accounting", Status: "ok"})
 			obj = Object{CPU: number(0)}
 		}
 		record(&f, tc.metric, obj, f.Window, "fixture:counter").Value = 100001
