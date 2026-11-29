@@ -26,7 +26,7 @@
 | `replay_archived` | **PASS** | **PASS** | 仓库全部 7 份历史录制（5 份 `v1` JSON + 2 份 `window.v1` JSONL）逐字节一致复算 |
 | `external_live` | **PASS** | **PASS** | 未修改 Python 80ms 休眠进程：3/3 窗命中 `syscall.slow.v1`（`clock_nanosleep`）+ `process_overview` + `target_exited` + 现场/落盘/回放逐字节一致 |
 | `cgroup_quota` | **PASS** | **PASS** | 同核竞争无配额 **3/3 `attributed / cpu_contention`**；施加祖先 `cpu.max=20000 100000` 后 **3/3 `insufficient_evidence / cgroup_quota_confounded`**；8 窗回放逐字节一致 |
-| `bpf_cleanup` | **PASS** | **PASS** | 退出前后 `bpftool prog/link/map` 快照（排除 `bpftool 7.2` 自身瞬态 `pid_iter`/`libbpf_` 探针 map）确认 `osdiag` 对象零残留 |
+| `bpf_cleanup` | **PASS** | **PASS** | 退出前后 `bpftool prog/link/map` 过滤后精简快照确认无任何 `osdiag` 对象残留，且 `links`/`maps` 恢复基线（注：amd64 退出期间宿主原有 2 个 systemd program 自然卸载，无新增或 `osdiag` 残留） |
 
 ## 三、openEuler 24.03 原生镜像实测注记
 

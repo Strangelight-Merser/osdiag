@@ -308,14 +308,34 @@ func requiredRolesFor(r diagnose.Report) []string {
 		return []string{}
 	}
 	if r.Status != "attributed" || r.SuspectedCause == nil {
+		cited := make(map[string]bool, len(r.EvidenceIDs))
+		for _, id := range r.EvidenceIDs {
+			cited[id] = true
+		}
+		hasCitedMetric := func(m string) bool {
+			for _, e := range r.Evidence {
+				if cited[e.ID] && e.Metric == m {
+					return true
+				}
+			}
+			return false
+		}
 		for _, reason := range r.Reasons {
 			switch reason {
 			case "multiple_supported_causes":
 				return []string{"multiple_causes"}
 			case "cgroup_quota_confounded":
-				return []string{"runnable", "cpu_run", "cgroup_throttled"}
+				roles := []string{"runnable", "cpu_run", "cgroup_throttled"}
+				if hasCitedMetric(diagnose.IRQTime) || hasCitedMetric(diagnose.CPUExposure) {
+					roles = append(roles, "irq_steal")
+				}
+				return roles
 			case "irq_steal_confounded":
-				return []string{"runnable", "cpu_run", "irq_steal"}
+				roles := []string{"runnable", "cpu_run", "irq_steal"}
+				if hasCitedMetric(diagnose.CgroupThrottled) {
+					roles = append(roles, "cgroup_throttled")
+				}
+				return roles
 			case "unlinked_io":
 				return []string{"pread_or_sleep"}
 			case "lost_events", "map_full", "missing_pair", "late_events",
@@ -341,8 +361,18 @@ func requiredRolesFor(r diagnose.Report) []string {
 	}
 }
 
+func isCoreQualityScope(scope string) bool {
+	switch scope {
+	case "request", "sched", "block", "syscall", "futex", "reclaim", "collector":
+		return true
+	default:
+		return false
+	}
+}
+
 // degradedScopes returns only decision-relevant degraded quality scopes for a rejection.
-// Optional scopes such as "stack" never trigger Decide() rejections and are excluded.
+// Optional scopes such as "stack" never trigger Decide() rejections, and "cgroup"/"cpu_accounting"
+// are only decision-relevant for cgroup_unverified / cpu_accounting_unverified.
 func degradedScopes(r diagnose.Report) []string {
 	reasonSet := make(map[string]bool, len(r.Reasons))
 	for _, rs := range r.Reasons {
@@ -356,25 +386,27 @@ func degradedScopes(r diagnose.Report) []string {
 		match := false
 		switch {
 		case reasonSet["cgroup_unverified"]:
-			match = q.Scope == "cgroup" && q.Status != "ok"
+			match = q.Scope == "cgroup"
 		case reasonSet["cpu_accounting_unverified"]:
-			match = q.Scope == "cpu_accounting" && q.Status != "ok"
+			match = q.Scope == "cpu_accounting"
+		case reasonSet["quality_unavailable"]:
+			match = isCoreQualityScope(q.Scope) && q.Status != "ok"
 		case reasonSet["lost_events"]:
-			match = q.LostEvents != nil && *q.LostEvents > 0
+			match = isCoreQualityScope(q.Scope) && q.LostEvents != nil && *q.LostEvents > 0
 		case reasonSet["map_full"]:
-			match = q.MapFull != nil && *q.MapFull > 0
+			match = isCoreQualityScope(q.Scope) && q.MapFull != nil && *q.MapFull > 0
 		case reasonSet["missing_pair"]:
-			match = q.MissingPair != nil && *q.MissingPair > 0
+			match = isCoreQualityScope(q.Scope) && q.MissingPair != nil && *q.MissingPair > 0
 		case reasonSet["late_events"]:
-			match = q.LateEvents != nil && *q.LateEvents > 0
+			match = isCoreQualityScope(q.Scope) && q.LateEvents != nil && *q.LateEvents > 0
 		default:
-			match = q.Status != "ok" ||
+			match = isCoreQualityScope(q.Scope) && (q.Status != "ok" ||
 				(q.LostEvents != nil && *q.LostEvents > 0) ||
 				(q.MapFull != nil && *q.MapFull > 0) ||
 				(q.MissingPair != nil && *q.MissingPair > 0) ||
 				(q.ReadErr != nil && *q.ReadErr > 0) ||
 				(q.LateEvents != nil && *q.LateEvents > 0) ||
-				len(q.Reasons) > 0
+				len(q.Reasons) > 0)
 		}
 		if match {
 			out = append(out, q.Scope)

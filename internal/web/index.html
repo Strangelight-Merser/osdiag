@@ -494,7 +494,10 @@ function renderRequests(d) {
   clear(list);
   if (!d.slow_requests || d.slow_requests.length === 0) {
     list.appendChild(el('div', 'muted', '本窗口无越过慢阈值的请求。'));
+    document.getElementById('timelineMeta').textContent = '本窗口无越过慢阈值的请求';
     clear(document.getElementById('timeline'));
+    const cc = document.getElementById('contextCounters');
+    if (cc) clear(cc);
     clear(document.getElementById('evTableBody'));
     return;
   }
@@ -578,8 +581,11 @@ function renderTimeline(req) {
       cc.appendChild(el('div', null, '窗口累计混淆计数（仅反映观察窗累计增量，无精确起止时刻，不绘作持续区间条）：'));
       cumulativeCounters.forEach(e => {
         const unit = e.unit || 'us';
+        const quant = (e.metric === 'cpu_irq_steal_us' && e.tick_us > 0)
+          ? `（含 3×tick 量化上界 +${Number(3 * e.tick_us).toLocaleString('en-US')} us）`
+          : '';
         const card = el('div', 'badge',
-          `${e.id}: ${e.metric} = ${Number(e.value).toLocaleString('en-US')} ${unit} · 对象 ${fmtObj(e.object)} · 观察范围 [${e.window.start_us}, ${e.window.end_us}) µs`
+          `${e.id}: ${e.metric} = ${Number(e.value).toLocaleString('en-US')} ${unit}${quant} · 对象 ${fmtObj(e.object)} · 观察范围 [${e.window.start_us}, ${e.window.end_us}) µs`
         );
         card.style.margin = '4px 6px 0 0';
         cc.appendChild(card);
@@ -717,16 +723,21 @@ function computeEvidenceScore(v, algoMatchesTruth) {
   if (roles.includes('multiple_causes')) {
     const evSet = new Set(v.evidence_ids || []);
     const pickedRoles = new Set();
+    const pickedSyscalls = new Set();
     let invalidPicks = 0;
     state.pickedEvidence.forEach((metric, id) => {
-      if (evSet.has(id)) pickedRoles.add(roleForMetric(metric));
-      else invalidPicks++;
+      if (evSet.has(id)) {
+        pickedRoles.add(roleForMetric(metric));
+        if (metric && metric.startsWith('syscall:')) pickedSyscalls.add(metric);
+      } else {
+        invalidPicks++;
+      }
     });
     const completeChains = new Set();
     if (pickedRoles.has('runnable') && pickedRoles.has('cpu_run')) completeChains.add('cpu');
     if (pickedRoles.has('pread_or_sleep') && pickedRoles.has('block_io')) completeChains.add('io');
     if (pickedRoles.has('futex_sleep')) completeChains.add('futex');
-    if (pickedRoles.has('syscall')) completeChains.add('syscall');
+    pickedSyscalls.forEach(sc => completeChains.add(sc));
     if (pickedRoles.has('reclaim')) completeChains.add('reclaim');
     const ok = completeChains.size >= 2 && invalidPicks === 0;
     return {
