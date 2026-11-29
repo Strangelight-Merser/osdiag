@@ -38,6 +38,9 @@ func RenderMarkdown(r Report) string {
 	if r.SuspectedCause != nil {
 		fmt.Fprintf(&b, "\n疑似原因 %s\n", cell(*r.SuspectedCause))
 	}
+	if r.SuspectedCause != nil && *r.SuspectedCause == throttle.cause {
+		b.WriteString("\n受害线程就绪等待期间，其所在 CPU 上的 cgroup 或祖先 cgroup 已耗尽 CPU 配额。\n")
+	}
 	if r.RuleID != nil {
 		fmt.Fprintf(&b, "\n归因规则 %s\n", cell(*r.RuleID))
 	}

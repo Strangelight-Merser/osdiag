@@ -4,11 +4,14 @@ import "osdiag/internal/diagnose"
 
 type scopeCounts struct{ lost, missing, readErr uint64 }
 type qualityCounters struct {
-	context cpuContext
-	sched   Quality
-	block   scopeCounts
-	w2      [3]scopeCounts
-	stack   schedSampleStats
+	cfs        schedCfsCounts
+	cfsLate    uint64
+	cfsDropped uint64
+	context    cpuContext
+	sched      Quality
+	block      scopeCounts
+	w2         [3]scopeCounts
+	stack      schedSampleStats
 }
 
 func (p *Probe) readQuality() (qualityCounters, error) {
@@ -24,6 +27,11 @@ func (p *Probe) readProbeCounters() (qualityCounters, error) {
 	var err error
 	if c.sched, err = p.Quality(); err != nil {
 		return c, err
+	}
+	if p.ExactCFSThrottle() {
+		if c.cfs, err = p.readCFSCounters(); err != nil {
+			return c, err
+		}
 	}
 	var block []schedBlockCounts
 	if err = p.obj.IoQuality.Lookup(uint32(0), &block); err != nil {
@@ -54,7 +62,7 @@ func (p *Probe) readProbeCounters() (qualityCounters, error) {
 func boundaryErrors(a, b qualityCounters) bool {
 	d := qualityDiff(a.sched, b.sched)
 	return d.MapFull+d.MissingPair+d.ReadErr+d.UpdateErr+d.HistoryShort+d.Migrated+d.Unattributed != 0 ||
-		d.LostEvents != nil && *d.LostEvents != 0 || a.block != b.block || a.w2 != b.w2
+		d.LostEvents != nil && *d.LostEvents != 0 || a.block != b.block || a.w2 != b.w2 || a.cfs != b.cfs
 }
 
 func (p *Probe) BeginWindow() error {
@@ -98,6 +106,9 @@ func (p *Probe) windowQuality(f *diagnose.Facts, cur qualityCounters) {
 	old := p.prevQuality
 	p.prevQuality = cur
 	appendCPUContext(f, old.context, cur.context)
+	if p.ExactCFSThrottle() {
+		f.DataQuality = append(f.DataQuality, cfsWindowQuality(old, cur))
+	}
 	q := schedWindowQuality(qualityDiff(old.sched, cur.sched))
 	f.DataQuality = append(f.DataQuality, q, scopeQuality("block", old.block, cur.block))
 	for i, name := range []string{"reclaim", "syscall", "futex"} {

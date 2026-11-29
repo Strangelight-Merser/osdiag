@@ -346,6 +346,8 @@ func requiredRolesFor(r diagnose.Report) []string {
 		return []string{"manual_review"}
 	}
 	switch *r.SuspectedCause {
+	case "cgroup_throttle":
+		return []string{"runnable", "cfs_throttle_span"}
 	case "cpu_contention":
 		return []string{"runnable", "cpu_run"}
 	case "block_io":
@@ -363,7 +365,7 @@ func requiredRolesFor(r diagnose.Report) []string {
 
 func isCoreQualityScope(scope string) bool {
 	switch scope {
-	case "request", "sched", "block", "syscall", "futex", "reclaim", "collector":
+	case "request", "sched", "block", "syscall", "futex", "reclaim", "collector", "cfs_throttle":
 		return true
 	default:
 		return false

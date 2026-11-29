@@ -26,6 +26,8 @@ func ValidateHeader(f Facts) string {
 
 func scopeFor(metric string) string {
 	switch {
+	case metric == CFSThrottleSpan:
+		return "cfs_throttle"
 	case metric == CgroupThrottled:
 		return "cgroup"
 	case metric == Reclaim:
@@ -36,6 +38,10 @@ func scopeFor(metric string) string {
 		return "syscall"
 	}
 	return ""
+}
+
+func hasExactThrottle(f Facts) bool {
+	return slices.ContainsFunc(f.DataQuality, func(q Quality) bool { return q.Scope == "cfs_throttle" })
 }
 
 func qualityReason(f Facts) (reason string, scopes []string) {
@@ -66,12 +72,18 @@ func qualityReason(f Facts) (reason string, scopes []string) {
 			scopes = append(scopes, scope)
 		}
 	}
+	// Exact spans are filtered at attachment using the victim's cgroup ancestry.
+	// Their presence and absence are meaningful only for that same hierarchy.
+	exact := hasExactThrottle(f)
+	if exact {
+		required["cgroup"] = true
+	}
 	seen := map[string]bool{}
 	for _, q := range f.DataQuality {
 		// Older recordings have no W2 scopes. When an active probe lost
 		// its only event, its quality still matters even without evidence.
 		switch q.Scope {
-		case "syscall", "futex", "reclaim", "collector":
+		case "syscall", "futex", "reclaim", "collector", "cfs_throttle":
 			required[q.Scope] = true
 		}
 		if !required[q.Scope] {
@@ -84,7 +96,9 @@ func qualityReason(f Facts) (reason string, scopes []string) {
 		if q.Scope == "block" && q.ReadErr != nil && *q.ReadErr > 0 {
 			record("block_read_err", "")
 		}
-		if q.Status != "ok" && q.Status != "partial" {
+		if exact && q.Scope == "cgroup" && q.Status != "ok" {
+			record("cgroup_unverified", q.Scope)
+		} else if q.Status != "ok" && q.Status != "partial" {
 			record("quality_unavailable", q.Scope)
 		}
 		if q.LateEvents != nil && *q.LateEvents > 0 {
@@ -99,6 +113,12 @@ func qualityReason(f Facts) (reason string, scopes []string) {
 		if q.LostEvents != nil && *q.LostEvents > 0 {
 			record("lost_events", q.Scope)
 		}
+		if q.Scope == "cfs_throttle" && (q.Status != "ok" || q.LostEvents == nil || q.MapFull == nil || q.MissingPair == nil || q.LateEvents == nil) {
+			record("quality_unavailable", q.Scope)
+		}
+	}
+	if exact && !seen["cgroup"] {
+		record("cgroup_unverified", "cgroup")
 	}
 	for scope := range required {
 		if !seen[scope] {
@@ -111,12 +131,14 @@ func qualityReason(f Facts) (reason string, scopes []string) {
 
 type rule struct{ id, cause, detail string }
 
+const CFSThrottleSpan = "cfs_throttle_span"
 const CgroupThrottled = "cgroup_throttled"
 const CPUExposure = "cpu_irq_steal_exposure"
 
 const IRQTime = "cpu_irq_steal_us"
 
 var cpu = rule{"cpu.same_core.v1", "cpu_contention", ""}
+var throttle = rule{"cpu.cfs_throttle.v1", "cgroup_throttle", ""}
 var disk = rule{"io.sync_read.v1", "block_io", ""}
 var reclaim = rule{"memory.direct_reclaim.v1", Reclaim, ""}
 var futex = rule{"futex.wait.v1", "futex_wait", ""}
@@ -144,7 +166,9 @@ func (c chains) add(r rule, s Span, ids ...string) {
 
 func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64) (chains, bool) {
 	c := chains{}
-	var waits, runs, reads, sleeps, blocks []Evidence
+	var waits, reads, sleeps, blocks []Evidence
+	runs := map[uint32][]Evidence{}
+	throttles := map[uint32][]Evidence{}
 	var runnable, linkedReads []Span
 	var syscalls []Evidence
 	ambiguous := false
@@ -155,11 +179,15 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 		}
 		if e.Metric == CPURun {
 			if e.Object.CPU != nil && e.Object.TID != nil && *e.Object.TID != 0 && !same(e.Object.TID, v.TID) {
-				runs = append(runs, e)
+				core := *e.Object.CPU
+				runs[core] = append(runs[core], e)
 			}
 			continue
 		}
 		switch e.Metric {
+		case CFSThrottleSpan:
+			core := *e.Object.CPU
+			throttles[core] = append(throttles[core], e)
 		case WakeWait, PreemptWait:
 			waits = append(waits, e)
 			runnable = append(runnable, s)
@@ -182,17 +210,29 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 		}
 	}
 	for _, w := range waits {
-		for _, run := range runs {
-			if same(w.Object.CPU, run.Object.CPU) {
-				s := req.Window.intersect(w.Window).intersect(run.Window)
-				if s.valid() {
-					c.add(cpu, s, w.ID, run.ID)
-					if c[cpu].cores == nil {
-						c[cpu].cores = map[uint32][]Span{}
-					}
-					core := *run.Object.CPU
-					c[cpu].cores[core] = append(c[cpu].cores[core], s)
+		if w.Object.CPU == nil {
+			continue
+		}
+		core := *w.Object.CPU
+		wait := req.Window.intersect(w.Window)
+		var frozen []Span
+		for _, t := range throttles[core] {
+			if s := wait.intersect(t.Window); s.valid() {
+				c.add(throttle, s, w.ID, t.ID)
+				frozen = append(frozen, s)
+			}
+		}
+		for _, eligible := range without(wait, union(frozen)) {
+			for _, run := range runs[core] {
+				s := eligible.intersect(run.Window)
+				if !s.valid() {
+					continue
 				}
+				c.add(cpu, s, w.ID, run.ID)
+				if c[cpu].cores == nil {
+					c[cpu].cores = map[uint32][]Span{}
+				}
+				c[cpu].cores[core] = append(c[cpu].cores[core], s)
 			}
 		}
 	}
@@ -229,7 +269,7 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 	var explained []Span
 	for r, chain := range c {
 		chain.spans = union(chain.spans)
-		if r != cpu && spanDuration(chain.spans) < specificMinimum {
+		if r != cpu && r != throttle && spanDuration(chain.spans) < specificMinimum {
 			continue
 		}
 		explained = append(explained, chain.spans...)
@@ -321,6 +361,10 @@ func Decide(f Facts) Report {
 				base = e
 			}
 			continue
+		case CFSThrottleSpan:
+			if owned(f.Victim, e.Object) && e.Object.CPU == nil {
+				return r.reject("invalid_evidence")
+			}
 		case Request, WakeWait, PreemptWait, CPURun, Pread, Sleep, Block, Unlinked, Reclaim, Futex:
 		default:
 			if !strings.HasPrefix(e.Metric, SyscallPrefix) {

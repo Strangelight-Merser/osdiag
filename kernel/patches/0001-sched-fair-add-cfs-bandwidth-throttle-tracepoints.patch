@@ -1,0 +1,140 @@
+Subject: [PATCH] sched/fair: Trace CFS bandwidth throttle transitions
+
+Per-cgroup bandwidth statistics do not identify the CPU or the interval
+during which runnable tasks were throttled. Expose the transitions with
+the task group's cgroup ID and runqueue CPU so observers can pair them.
+Report the duration accounted by CFS on unthrottle. Keep openEuler's
+separate QoS throttling path out of the bandwidth events.
+
+diff --git a/include/trace/events/sched.h b/include/trace/events/sched.h
+index ee7a37e..0c571f7 100644
+--- a/include/trace/events/sched.h
++++ b/include/trace/events/sched.h
+@@ -476,6 +476,61 @@ TRACE_EVENT(sched_process_exec,
+ );
+ 
+ 
++#ifdef CONFIG_CFS_BANDWIDTH
++TRACE_EVENT(sched_cfs_throttle,
++
++	TP_PROTO(u64 cgroup_id, int cpu, unsigned int nr_queued, s64 quota,
++		 u64 period),
++
++	TP_ARGS(cgroup_id, cpu, nr_queued, quota, period),
++
++	TP_STRUCT__entry(
++		__field(u64, cgroup_id)
++		__field(int, cpu)
++		__field(unsigned int, nr_queued)
++		__field(s64, quota)
++		__field(u64, period)
++	),
++
++	TP_fast_assign(
++		__entry->cgroup_id = cgroup_id;
++		__entry->cpu = cpu;
++		__entry->nr_queued = nr_queued;
++		__entry->quota = quota;
++		__entry->period = period;
++	),
++
++	TP_printk("cgroup_id=%llu cpu=%d nr_queued=%u quota=%lld period=%llu",
++		  __entry->cgroup_id, __entry->cpu, __entry->nr_queued,
++		  __entry->quota, __entry->period)
++);
++
++TRACE_EVENT(sched_cfs_unthrottle,
++
++	TP_PROTO(u64 cgroup_id, int cpu, unsigned int nr_queued, u64 throttled_ns),
++
++	TP_ARGS(cgroup_id, cpu, nr_queued, throttled_ns),
++
++	TP_STRUCT__entry(
++		__field(u64, cgroup_id)
++		__field(int, cpu)
++		__field(unsigned int, nr_queued)
++		__field(u64, throttled_ns)
++	),
++
++	TP_fast_assign(
++		__entry->cgroup_id = cgroup_id;
++		__entry->cpu = cpu;
++		__entry->nr_queued = nr_queued;
++		__entry->throttled_ns = throttled_ns;
++	),
++
++	TP_printk("cgroup_id=%llu cpu=%d nr_queued=%u throttled_ns=%llu",
++		  __entry->cgroup_id, __entry->cpu, __entry->nr_queued,
++		  __entry->throttled_ns)
++);
++#endif /* CONFIG_CFS_BANDWIDTH */
++
+ #ifdef CONFIG_SCHEDSTATS
+ #define DEFINE_EVENT_SCHEDSTAT DEFINE_EVENT
+ #define DECLARE_EVENT_CLASS_SCHEDSTAT DECLARE_EVENT_CLASS
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 84af50f..65cfbf0 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -20,6 +20,7 @@
+  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
+  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+  */
++#include <linux/cgroup.h>
+ #include <linux/energy_model.h>
+ #include <linux/mmap_lock.h>
+ #include <linux/hugetlb_inline.h>
+@@ -5878,6 +5879,17 @@ static int tg_throttle_down(struct task_group *tg, void *data)
+ 	return 0;
+ }
+ 
++static inline u64 cfs_rq_cgroup_id(struct cfs_rq *cfs_rq)
++{
++#ifdef CONFIG_CGROUPS
++	struct cgroup *cgrp = cfs_rq->tg->css.cgroup;
++
++	if (cgrp)
++		return cgroup_id(cgrp);
++#endif
++	return 0;
++}
++
+ static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
+ {
+ 	struct rq *rq = rq_of(cfs_rq);
+@@ -5980,6 +5992,10 @@ done:
+ 	SCHED_WARN_ON(cfs_rq->throttled_clock);
+ 	if (cfs_rq->nr_running)
+ 		cfs_rq->throttled_clock = rq_clock(rq);
++	if (trace_sched_cfs_throttle_enabled())
++		trace_sched_cfs_throttle(cfs_rq_cgroup_id(cfs_rq), cpu_of(rq),
++					 cfs_rq->h_nr_running, (s64)READ_ONCE(cfs_b->quota),
++					 ktime_to_ns(READ_ONCE(cfs_b->period)));
+ 	return true;
+ }
+ 
+@@ -5990,6 +6006,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
+ 	struct cfs_bandwidth *cfs_b = tg_cfs_bandwidth(cfs_rq->tg);
+ 	struct sched_entity *se;
+ 	long task_delta, idle_task_delta;
++	u64 throttled_ns = 0;
+ #ifdef CONFIG_QOS_SCHED_SMT_EXPELLER
+ 	long qos_idle_delta;
+ #endif
+@@ -6010,11 +6027,15 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
+ 
+ 	raw_spin_lock(&cfs_b->lock);
+ 	if (cfs_rq->throttled_clock) {
+-		cfs_b->throttled_time += rq_clock(rq) - cfs_rq->throttled_clock;
++		throttled_ns = rq_clock(rq) - cfs_rq->throttled_clock;
++		cfs_b->throttled_time += throttled_ns;
+ 		cfs_rq->throttled_clock = 0;
+ 	}
+ 	list_del_rcu(&cfs_rq->throttled_list);
+ 	raw_spin_unlock(&cfs_b->lock);
++	if (trace_sched_cfs_unthrottle_enabled())
++		trace_sched_cfs_unthrottle(cfs_rq_cgroup_id(cfs_rq), cpu_of(rq),
++					   cfs_rq->h_nr_running, throttled_ns);
+ 
+ 	/* update hierarchical throttle state */
+ 	walk_tg_tree_from(cfs_rq->tg, tg_nop, tg_unthrottle_up, (void *)rq);

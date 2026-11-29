@@ -21,11 +21,12 @@ type Report struct {
 	Tracepoints map[string]bool   `json:"tracepoints"`
 	Load        string            `json:"bpf_load_unload"`
 	DryRun      map[string]string `json:"dry_run_attach"`
+	CFSThrottle string            `json:"cfs_throttle"`
 	OK          bool              `json:"ok"`
 }
 
 func Check() Report {
-	r := Report{Arch: runtime.GOARCH, Tracepoints: make(map[string]bool), OK: true}
+	r := Report{Arch: runtime.GOARCH, CFSThrottle: "unverified", Tracepoints: make(map[string]bool), OK: true}
 	data, err := os.ReadFile("/etc/os-release")
 	if err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
@@ -75,6 +76,12 @@ func Check() Report {
 			r.DryRun[mode] = err.Error()
 			r.Load = "failed"
 			continue
+		}
+		if mode == "targeted" {
+			r.CFSThrottle = "fallback"
+			if probe.ExactCFSThrottle() {
+				r.CFSThrottle = "available"
+			}
 		}
 		probe.Close()
 		r.DryRun[mode] = "ok"

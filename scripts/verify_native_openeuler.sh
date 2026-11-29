@@ -148,9 +148,15 @@ if [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]]; then
         jq -sc ".[1:] | map([.status,.suspected_cause,.reasons])" "$tmp/comp.jsonl"
         jq -sc ".[1:] | map([.status,.suspected_cause,.reasons])" "$tmp/quota.jsonl"
         jq -se "length==4 and all(.[1:][]; .status==\"attributed\" and .suspected_cause==\"cpu_contention\")" "$tmp/comp.jsonl" >/dev/null
-        jq -se "length==4 and all(.[1:][]; .status==\"insufficient_evidence\" and .reasons==[\"cgroup_quota_confounded\"])" "$tmp/quota.jsonl" >/dev/null
+        cfs_mode=$(./"$bin" doctor | jq -r ".cfs_throttle // \"fallback\"")
+        if [[ $cfs_mode == "available" ]]; then
+            jq -se "length==4 and all(.[1:][]; any(.data_quality[]; .scope==\"cfs_throttle\" and .status==\"ok\") and ((.status==\"attributed\" and .suspected_cause==\"cgroup_throttle\") or (.status==\"insufficient_evidence\" and .reasons==[\"multiple_supported_causes\"])))" "$tmp/quota.jsonl" >/dev/null
+            echo "PASS cgroup_quota (exact OLK-6.6): 3/3 cpu_contention without quota, 3/3 exact cfs_throttle attribution/split with ancestor quota, 8/8 replay match"
+        else
+            jq -se "length==4 and all(.[1:][]; .status==\"insufficient_evidence\" and .reasons==[\"cgroup_quota_confounded\"])" "$tmp/quota.jsonl" >/dev/null
+            echo "PASS cgroup_quota: 3/3 cpu_contention without quota, 3/3 cgroup_quota_confounded with ancestor quota, 8/8 replay match"
+        fi
         cp "$tmp/all.jsonl" "'"$out"'/cgroup-control.jsonl"
-        echo "PASS cgroup_quota: 3/3 cpu_contention without quota, 3/3 cgroup_quota_confounded with ancestor quota, 8/8 replay match"
     '
 else
     echo "SKIP cgroup_quota (cgroup_fs=$(stat -fc %T /sys/fs/cgroup), requires systemd.unified_cgroup_hierarchy=1)" | tee -a "$out/summary.txt"

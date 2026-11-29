@@ -57,9 +57,29 @@ func (p *Probe) decodeInterval(raw []byte) error {
 }
 
 func (p *Probe) Facts(v diagnose.Object, window diagnose.Span, base Baseline, requests []diagnose.Span, waits []Wait) (diagnose.Facts, error) {
+	var open map[cfsStart]bool
+	if p.ExactCFSThrottle() {
+		var err error
+		open, err = p.cfsOpenAt(window.EndUS)
+		if err != nil {
+			return diagnose.Facts{}, err
+		}
+		more, err := p.Drain()
+		if err != nil {
+			return diagnose.Facts{}, err
+		}
+		waits = append(waits, more...)
+	}
 	counters, err := p.readQuality()
 	if err != nil {
 		return diagnose.Facts{}, err
+	}
+	if p.ExactCFSThrottle() {
+		// Facts can be requested repeatedly from a recording. Keep its full
+		// stream for the next query and append only this query's projection.
+		previous := p.intervals
+		defer func() { p.intervals = previous }()
+		p.intervals = append(p.intervals, p.cfsWindow(window, open, &pendingEvents{observationStart: window.StartUS}, &counters)...)
 	}
 	return p.facts(v, window, base, requests, waits, counters, false)
 }
@@ -98,7 +118,9 @@ func (p *Probe) facts(v diagnose.Object, window diagnose.Span, base Baseline, re
 		}
 	}
 	for _, e := range p.intervals {
-		e.Object = v
+		if e.Metric != diagnose.CFSThrottleSpan {
+			e.Object = v
+		}
 		add(e)
 	}
 	p.windowQuality(&f, counters)

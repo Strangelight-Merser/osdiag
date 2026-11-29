@@ -148,6 +148,16 @@
   * 三类补全事件链正负例（双架构均逐字节 `replay` 通过且含原始/过滤后 `bpftool` 快照）：`futex` 正例 3/3 `futex_wait` / EAGAIN 负例 0/3、`block_io` 正例 3/3 `block_io`（双层 loop 实配对 `pread64` + `block_sync_issue_complete`） / 热页缓存负例 0/3、`direct_reclaim` 真实捕获 memcg 回收事件（ARM64 1,625–1,852 条/窗、amd64 757–898 条/窗） / 无压负例 0 条。
 - **验证与功能边界**：性能开销 4 档基准与 Redis 吞吐实测在 HVF/LinuxKit 硬件虚拟化环境测得（软件仿真 x86_64 TCG 不用于性能压测）；可选 LLM 解释层仅作为只读锁定 `Report` JSON 的自然语言翻译器，严禁参与根因裁定。
 
+### 5.8 openEuler OLK-6.6 最小调度器内核补丁与实机 A/B 对照
+
+- **内核改动点**（[0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch](../kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)）：在精确匹配的 `6.6.0-28.0.0.34.oe2403` 源码树中修改 `include/trace/events/sched.h` 与 `kernel/sched/fair.c`，在 `throttle_cfs_rq()` / `unthrottle_cfs_rq()`（跳过 openEuler 独立的 `QOS_THROTTLED` 路径并在 `cfs_b->lock` 外）新增两个静态 `TRACE_EVENT`：`sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle`（未挂载时通过静态分支 `NOP` 实现零开销）。
+- **双模式无缝兼容**：同一份静态二进制启动时自动探测——原版内核自动回退 `fallback`（沿用既有 `cpu.stat` 上界门控，零回归）；补丁内核自动启用 `available` 精确模式，通过 `cfs_open` 快照与 ringbuf 完成无竞态跨窗截断，将目标线程就绪等待精确拆分为 `cpu.cfs_throttle.v1`（`cgroup_throttle`）与解冻后同核竞争 `cpu.same_core.v1`（`cpu_contention`）。
+- **原版 `6.6.0-28` vs 补丁版 `6.6.0.osdiag` 同机 Redis 7.2 实测**（详见 [olk66-cfs-throttle.md](olk66-cfs-throttle.md)，证据归档 `testdata/evaluation/olk66-cfs-throttle-ab-arm64.tar.gz`）：
+  * `B_pure_quota25`（25% 父组配额 + 异核干扰，P99 ~72 ms）：原版 **4/4 误判 `slow_syscall`（702.3 ms）** → 补丁版 **4/4 精确归因 `cgroup_throttle`（712.3 ms，`syscall` 降至 0.28 ms）**；
+  * `C_mixed_quota10_both`（10% 配额 + 同核干扰，P99 35.6–39.6 ms）：原版 **3/3 盲判单一 `cpu_contention`（872.3 ms）** → 补丁版 **3/3 精确拆解为 `cfs=261.2 ms` + `cpu=618.3 ms`（`multiple_supported_causes`）**；
+  * `D_mixed_quota5_heavy`（5% 配额 + 同核干扰，P99 75.6 ms，飙升 18.8×）：原版 **3/3 盲判单一 `cpu_contention`（898.0 ms）** → 补丁版 **3/3 精确拆解为 `cfs=577.5 ms` + `cpu=314.6 ms`**；
+  * `E_relax_quota`（放宽父组配额）：P99 回落 18.8× 至 4.0 ms，`cfs` 归零，两套内核均恢复 `3/3 cpu_contention`；全部 42 个窗口回放逐字节一致、退出后 BPF 零残留。
+
 ---
 
 ## 第 6 章 盲测演示与证据复核流程（现场答辩脚本）
@@ -217,7 +227,8 @@
 
 ## 第 9 章 操作系统教学实验包
 
-配套 3 份“每实验一页”的教学指导书与一键运行入口 `./labs/run`：
+配套 4 份教学指导书与一键运行入口 `./labs/run`：
 - **实验一（[labs/cpu.md](../labs/cpu.md)）**：同核 CPU 抢占 vs 异核满载对照，理解 `sched_wakeup` 与 `TASK_RUNNING` 抢占切出双起点；
 - **实验二（[labs/io.md](../labs/io.md)）**：同一服务同步块 I/O 阻塞观测，理解 `pread64` 睡眠、`request` 配对与 `kworker` 完成上下文边界；
-- **实验三（[labs/blind.md](../labs/blind.md)）**：防泄题盲测实验，按“选对根因（50%）+ 勾选证据命中 `evidence_ids`（50%）”双维计分。
+- **实验三（[labs/blind.md](../labs/blind.md)）**：防泄题盲测实验，按“选对根因（50%）+ 勾选证据命中 `evidence_ids`（50%）”双维计分；
+- **实验四（[labs/cfs-throttle.md](../labs/cfs-throttle.md)）**：内核调度器补丁实验，亲手给 openEuler `OLK-6.6` `kernel/sched/fair.c` 添加 CFS 带宽节流静态 tracepoint，并通过原版 vs 补丁版 Redis A/B 对照拆解 cgroup 限流与同核抢占。

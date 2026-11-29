@@ -6,7 +6,8 @@
 
 ## 核心特点
 
-- **单二进制零依赖跨架构交付**：通过 `bpf2go` 在构建期嵌入 CO-RE eBPF 字节码，产出 `linux/arm64`（~9.4 MB）与 `linux/amd64`（~9.8 MB）静态 ELF，目标 openEuler 机器免装 Go、Clang 或 Python。
+- **openEuler OLK-6.6 最小调度器内核补丁 + 双模式无缝降级**：针对原版 Linux 6.6 缺少 CFS 带宽限流静态事件导致的盲区，提供基于 `6.6.0-28.0.0.34.oe2403` 的 140 行最小内核补丁（[kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch](kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)），在 `kernel/sched/fair.c` 暴露 `sched:sched_cfs_throttle` / `sched:sched_cfs_unthrottle`。同一份静态二进制启动时自动探测：在原版内核走 `fallback` 零依赖兼容；在补丁内核自动启用 `available` 精确模式，实现纯 25% 配额准确归因 `cgroup_throttle`（消除原版 `slow_syscall` 误判）及 10%/5% 混部下 `cpu.cfs_throttle.v1` 与 `cpu.same_core.v1` 微秒级拆分（详见[OLK-6.6 补丁与 A/B 实机对照](docs/olk66-cfs-throttle.md)）。
+- **单二进制零依赖跨架构交付**：通过 `bpf2go` 在构建期嵌入 CO-RE eBPF 字节码，产出 `linux/arm64`（~9.8 MB）与 `linux/amd64`（~9.8 MB）静态 ELF，目标 openEuler 机器免装 Go、Clang 或 Python。
 - **五类典型异常全覆盖 + 异常触发短时采栈**：
   1. CPU 调度延迟与同核竞争（`sched_wakeup(_new)` + `TASK_RUNNING` 抢占切出双起点）
   2. 同步块 I/O 延迟抖动（`pread64` + 读内睡眠 + 内核 `request` 身份配对 `issue → complete`）
@@ -15,7 +16,7 @@
   5. 锁 / futex 阻塞等待（剔除立即返回的 `EAGAIN`，仅计实际睡眠）
   - 仅在异常窗口触发 **5 秒采栈 + 30 秒冷却**，常态路径使用内核有界 map 聚合。四档对照可分别量化定向观测和触发采栈的增量，见[开销实测](docs/overhead-benchmark.md)。
 - **单一事实来源与确定性归因**：实时采集与离线 `osdiag replay` 共用唯一纯函数 `Decide(Facts) Report`，每条结论绑定可核验的 `evidence_ids` 与 `data_quality`（证据不足或双因同时成立直接降级返回 `insufficient_evidence`，绝不靠猜测或 LLM 幻觉定根因）。
-- **一体化 OS 教学与盲测演示台**：内置原生单页 HTML（`osdiag serve --blind`），揭晓前后端严格通过 `BlindProjection` 剥离结论字段防泄题，配套 3 份一页 OS 实验指导书（`labs/cpu.md`、`labs/io.md`、`labs/blind.md`）。五类异常的真实内核录制位于 `testdata/recordings/`。
+- **一体化 OS 教学与盲测演示台**：内置原生单页 HTML（`osdiag serve --blind`），揭晓前后端严格通过 `BlindProjection` 剥离结论字段防泄题，配套 4 份 OS 实验指导书（`labs/cpu.md`、`labs/io.md`、`labs/blind.md` 及新增内核补丁实验 `labs/cfs-throttle.md`）。五类异常的真实内核录制位于 `testdata/recordings/`，原版 vs 补丁版 OLK-6.6 A/B 对照归档位于 `testdata/evaluation/olk66-cfs-throttle-ab-arm64.tar.gz`。
 
 ## 演示视频
 
@@ -77,15 +78,16 @@ make test-redis      # 未修改 Redis 7.2 六阶段单变量因果干预演示
 
 | 路径 | 说明 |
 |---|---|
-| `bpf/` | C eBPF CO-RE 探针源码（调度、块 I/O、内存回收、syscall、futex、采栈） |
-| `internal/doctor/` | 运行时内核 BTF、tracefs 与最小 BPF 加载/卸载预检 |
+| `kernel/` | openEuler `OLK-6.6`（`6.6.0-28.0.0.34.oe2403`）CFS 带宽节流静态 tracepoint 最小补丁与构建指南 |
+| `bpf/` | C eBPF CO-RE 探针源码（调度、CFS 带宽节流、块 I/O、内存回收、syscall、futex、采栈） |
+| `internal/doctor/` | 运行时内核 BTF、tracefs、可选 OLK-6.6 节流扩展与最小 BPF 加载/卸载预检 |
 | `internal/collect/` | `bpf2go` 嵌入、每秒窗口拉取、目标事件配对、`Facts` 装配与短时采栈 |
-| `internal/diagnose/` | 纯 Go 确定性归因引擎 `Decide(Facts)`、保守上界混淆门控、Markdown 渲染、盲测投影与反例单测 |
+| `internal/diagnose/` | 纯 Go 确定性归因引擎 `Decide(Facts)`、CFS 节流区间拆分与保守上界混淆门控、Markdown 渲染、盲测投影与反例单测 |
 | `internal/explain/` | 只读确定性教学解释器与可选 OpenAI-compatible 解释适配层（含 `[eID]` 引用校验） |
 | `internal/web/` | `go:embed` 原生单页盲测 HTML/JS/CSS 与防泄题 HTTP 服务 |
 | `internal/labsvc/` | 单串行绑核教学微服（固定计算 + 对齐 `O_DIRECT` 同步读）与压测录制 |
-| `labs/` | `./labs/run` 统一入口与 `cpu.md`、`io.md`、`blind.md` 三份教学实验指导书 |
-| `docs/` | 设计文档（[DESIGN.md](docs/DESIGN.md)）、模块契约（[CONTRACT.md](docs/CONTRACT.md)）、原生 openEuler 6.6 双架构验收（[openeuler66-verification.md](docs/openeuler66-verification.md)）、多场景矩阵（[evaluation-matrix.md](docs/evaluation-matrix.md)）、Redis 干预（[redis-intervention.md](docs/redis-intervention.md)）与答辩手册（[DEFENSE-SCRIPT.md](docs/DEFENSE-SCRIPT.md)） |
+| `labs/` | `./labs/run` 统一入口与 `cpu.md`、`io.md`、`blind.md`、`cfs-throttle.md` 四份教学实验指导书 |
+| `docs/` | 设计文档（[DESIGN.md](docs/DESIGN.md)）、模块契约（[CONTRACT.md](docs/CONTRACT.md)）、OLK-6.6 补丁与 A/B 实机对照（[olk66-cfs-throttle.md](docs/olk66-cfs-throttle.md)）、原生 openEuler 6.6 双架构验收（[openeuler66-verification.md](docs/openeuler66-verification.md)）、多场景矩阵（[evaluation-matrix.md](docs/evaluation-matrix.md)）、Redis 干预（[redis-intervention.md](docs/redis-intervention.md)）与答辩手册（[DEFENSE-SCRIPT.md](docs/DEFENSE-SCRIPT.md)） |
 | `testdata/recordings/` | 5 份 `v1` 录制（`cpu`/`io`/`futex`/`syscall`/`reclaim`）与 2 份 `window.v1` JSONL 录制（`cgroup_confounded`/`redis_intervention`） |
 
 ## 文档与开源协议

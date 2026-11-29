@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Native openEuler 6.6 A/B verification for OLK-6.6 CFS bandwidth throttle tracepoints.
+# Runs the exact same unmodified Redis 7.2 + osdiag static binary on both stock and patched kernels.
+set -euo pipefail
+
+mode="${1:-auto}" # stock | patched | auto
+out="${2:-}"
+
+cd "$(dirname "$0")/.."
+case $(uname -m) in
+    aarch64) arch=arm64 ;;
+    x86_64)  arch=amd64 ;;
+    *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+esac
+bin="dist/osdiag-linux-$arch"
+[[ -x $bin ]] || { echo "missing static binary: $bin" >&2; exit 1; }
+command -v redis-server >/dev/null || { echo "missing redis-server" >&2; exit 1; }
+command -v bpftool >/dev/null || { echo "missing bpftool" >&2; exit 1; }
+command -v jq >/dev/null || { echo "missing jq" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "missing python3" >&2; exit 1; }
+[[ $(stat -fc %T /sys/fs/cgroup) == "cgroup2fs" ]] || { echo "cgroup v2 required" >&2; exit 1; }
+
+if [[ -z $out ]]; then
+    mkdir -p build
+    out=$(mktemp -d "build/olk66-cfs-$arch.XXXXXX")
+else
+    mkdir -p "$out"
+fi
+echo "Run directory: $out"
+
+uname -a > "$out/uname.txt"
+cat /etc/os-release > "$out/os-release.txt"
+redis-server --version > "$out/redis-version.txt"
+
+# 1. Doctor + tracefs capability check
+"$bin" doctor > "$out/doctor.json"
+cfs_mode=$(jq -r '.cfs_throttle' "$out/doctor.json")
+jq -e '.ok == true' "$out/doctor.json" >/dev/null
+echo "kernel=$(uname -r) cfs_throttle=$cfs_mode"
+
+if [[ $mode == "auto" ]]; then
+    if [[ $cfs_mode == "available" ]]; then mode="patched"; else mode="stock"; fi
+fi
+if [[ $mode == "patched" ]]; then
+    [[ $cfs_mode == "available" ]] || { echo "FAIL: expected cfs_throttle=available on patched kernel, got $cfs_mode" >&2; exit 1; }
+    for ev in sched_cfs_throttle sched_cfs_unthrottle; do
+        f="/sys/kernel/tracing/events/sched/$ev/format"
+        [[ -r $f ]] || { echo "FAIL: missing tracefs format $f" >&2; exit 1; }
+        cp "$f" "$out/$ev.format"
+    done
+else
+    [[ $cfs_mode == "fallback" ]] || { echo "FAIL: expected cfs_throttle=fallback on stock kernel, got $cfs_mode" >&2; exit 1; }
+fi
+
+# 2. BPF snapshot helper (raw + osdiag-filtered)
+snap_bpf() {
+    local prefix="$1"
+    for kind in prog map link; do
+        bpftool -j "$kind" show > "${prefix}.${kind}.raw.json"
+        if [[ $kind == "prog" ]]; then
+            jq -c '[.[] | select((.name // "") | test("^osdiag"))] | sort_by(.id)' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
+        elif [[ $kind == "map" ]]; then
+            jq -c '[.[] | select((.name // "") | test("^(totals|by_tid|pending|history|events|reading|io_quality|w2_|stack_|mapping_|target_cgroups|cfs_open|cfs_quality|cfs_attach_ns)"))] | sort_by(.id)' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
+        else
+            jq -c '[.[] | select(.prog_id != null)] | length' "${prefix}.${kind}.raw.json" > "${prefix}.${kind}.osdiag.json"
+        fi
+    done
+}
+
+snap_bpf "$out/bpf_before"
+
+# 3. Setup cgroup v2 hierarchy (ancestor quota + leaf worker)
+cg=$(mktemp -d /sys/fs/cgroup/osdiag-olk66.XXXXXX)
+target= peer= client= observer=
+stop_pid() { if [[ -n ${1:-} ]]; then kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; fi; }
+cleanup() {
+    local rc=$?
+    stop_pid "$observer"; stop_pid "$client"; stop_pid "$peer"; stop_pid "$target"
+    for dir in "$cg/limited/worker" "$cg/limited" "$cg/peer" "$cg"; do
+        [[ -d $dir ]] && rmdir "$dir" 2>/dev/null || true
+    done
+    printf '%s\n' "$rc" > "$out/exit-status"
+}
+trap cleanup EXIT
+
+echo +cpu > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+echo +cpu > "$cg/cgroup.subtree_control"
+mkdir "$cg/limited" "$cg/peer"
+echo +cpu > "$cg/limited/cgroup.subtree_control"
+mkdir "$cg/limited/worker"
+
+# 4-vCPU pin layout (0: observer, 1: redis + same-core peer, 2: off-core peer, 3: client)
+cpu=1
+other=2
+client_cpu=3
+obs_cpu=0
+
+taskset -c "$cpu" bash -c 'echo $$ > "$1/cgroup.procs"; exec redis-server --bind 127.0.0.1 --save "" --appendonly no --io-threads 1 --port 16379' _ "$cg/limited/worker" > "$out/redis.log" 2>&1 &
+target=$!
+for ((i=0;i<100;i++)); do grep -q 'Ready to accept connections' "$out/redis.log" && break; sleep .05; done
+grep -q 'Ready to accept connections' "$out/redis.log" || { cat "$out/redis.log"; exit 1; }
+
+taskset -c "$cpu" bash -c 'echo $$ > "$1/cgroup.procs"; while :; do :; done' _ "$cg/peer" &
+peer=$!
+
+# 5 stages:
+# A_pure_cpu           : max quota + same-core peer (pure CPU contention)
+# B_pure_quota25       : 25% ancestor quota + off-core peer (pure CFS throttle -> stock false slow_syscall vs patched exact cgroup_throttle)
+# C_mixed_quota10_both : 10% ancestor quota + same-core peer (both >20% -> stock blind cpu_contention vs patched exact split!)
+# D_mixed_quota5_heavy : 5% ancestor quota + same-core peer (heavy quota + peer -> stock cgroup_quota_confounded vs patched exact split!)
+# E_relax_quota        : max quota + same-core peer (causal recovery -> 0 us throttle, cpu_contention)
+rm -f "$out/all.jsonl"
+for stage in A_pure_cpu B_pure_quota25 C_mixed_quota10_both D_mixed_quota5_heavy E_relax_quota; do
+    case $stage in
+        A_pure_cpu)           taskset -pc "$cpu"   "$peer" >/dev/null; quota="max 100000";   pweight=100; nwin=4 ;;
+        B_pure_quota25)       taskset -pc "$other" "$peer" >/dev/null; quota="25000 100000"; pweight=100; nwin=5 ;;
+        C_mixed_quota10_both) taskset -pc "$cpu"   "$peer" >/dev/null; quota="10000 100000"; pweight=100; nwin=4 ;;
+        D_mixed_quota5_heavy) taskset -pc "$cpu"   "$peer" >/dev/null; quota="5000 100000";  pweight=100; nwin=4 ;;
+        E_relax_quota)        taskset -pc "$cpu"   "$peer" >/dev/null; quota="max 100000";   pweight=100; nwin=4 ;;
+    esac
+    echo "$quota" > "$cg/limited/cpu.max"
+    echo "$pweight" > "$cg/peer/cpu.weight"
+    [[ $(cat "$cg/limited/worker/cpu.max") == "max 100000" ]]
+
+    taskset -c "$client_cpu" python3 scripts/redis_client.py > "$out/$stage.client" &
+    client=$!
+    until [[ -s "$out/$stage.client" ]]; do kill -0 "$client"; sleep .01; done
+
+    taskset -c "$obs_cpu" "$bin" observe --pid "$target" --tid "$target" --windows "$nwin" --diagnose \
+        --format jsonl --save "$out/$stage.jsonl" > "$out/$stage.live.jsonl" &
+    observer=$!
+    until [[ -s "$out/$stage.jsonl" ]]; do kill -0 "$observer"; sleep .01; done
+    kill -USR1 "$client"
+    wait "$observer"; observer=
+    kill -TERM "$client"; wait "$client" 2>/dev/null || true; client=
+
+    cmp "$out/$stage.live.jsonl" "$out/$stage.jsonl"
+    "$bin" replay --format jsonl "$out/$stage.jsonl" > "$out/$stage.replay.jsonl"
+    cmp "$out/$stage.jsonl" "$out/$stage.replay.jsonl"
+    cat "$out/$stage.jsonl" >> "$out/all.jsonl"
+
+    tail -1 "$out/$stage.client" | jq -c --arg stage "$stage" --arg mode "$mode" --arg kernel "$(uname -r)" \
+        --arg quota "$(cat "$cg/limited/cpu.max")" --argjson pweight "$pweight" --argjson target "$target" \
+        --argjson peer_cpu "$(taskset -pc "$peer" | awk '{print $NF}')" \
+        '. + {stage:$stage, mode:$mode, kernel:$kernel, parent_cpu_max:$quota, peer_weight:$pweight, redis_tid:$target, peer_cpu:$peer_cpu}' \
+        > "$out/$stage.metrics.json"
+
+    echo "--- $stage ($mode) ---"
+    jq -c 'del(.histogram_us)' "$out/$stage.metrics.json"
+    jq -sc '.[1:] | map({status, cause: .suspected_cause, rule: .rule_id, reasons, thr_stat_us: ([.data_quality[]|select(.scope=="cgroup")|.cgroups[]|.throttled_usec]|add), durations: (.window_durations // [] | map({rule: .rule_id, us: .duration_us, share: ((.share*1000|round)/10)})), cfs_q: ([.data_quality[] | select(.scope=="cfs_throttle") | {status, lost: .lost_events, full: .map_full, miss: .missing_pair, late: .late_events}])})' "$out/$stage.jsonl"
+done
+
+jq -s '.' "$out"/*.metrics.json > "$out/metrics.json"
+"$bin" replay --format jsonl "$out/all.jsonl" > "$out/all.replay.jsonl"
+cmp "$out/all.jsonl" "$out/all.replay.jsonl"
+
+# Stop workloads and verify zero osdiag BPF residuals
+stop_pid "$peer"; peer=
+stop_pid "$target"; target=
+sleep 0.3
+snap_bpf "$out/bpf_after"
+for kind in prog map; do
+    jq -e 'length == 0' "$out/bpf_after.${kind}.osdiag.json" >/dev/null || {
+        echo "FAIL: osdiag BPF $kind residual detected!" >&2
+        cat "$out/bpf_after.${kind}.osdiag.json" >&2
+        exit 1
+    }
+done
+
+# Assertions specific to mode
+jq -se '.[1:] | all(.[]; .status=="attributed" and .suspected_cause=="cpu_contention" and .rule_id=="cpu.same_core.v1")' "$out/A_pure_cpu.jsonl" >/dev/null
+jq -se '.[1:] | all(.[]; .status=="attributed" and .suspected_cause=="cpu_contention" and .rule_id=="cpu.same_core.v1")' "$out/E_relax_quota.jsonl" >/dev/null
+
+if [[ $mode == "patched" ]]; then
+    # B_pure_quota25: all cfs_throttle quality ok, and >=2 quality-ok scored windows attributed to cgroup_throttle (zero false slow_syscall!)
+    jq -se '.[1:] | all(.[]; any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok" and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0)) and ([.[1:][] | select(.status=="attributed" and .suspected_cause=="cgroup_throttle" and .rule_id=="cpu.cfs_throttle.v1")] | length >= 2) and ([.[1:][] | select(.suspected_cause=="slow_syscall")] | length == 0)' "$out/B_pure_quota25.jsonl" >/dev/null
+    # C_mixed_quota10_both and D_mixed_quota5_heavy: exact cfs_throttle spans observed (>150ms), quality ok, ZERO cgroup_quota_confounded!
+    for st in C_mixed_quota10_both D_mixed_quota5_heavy; do
+        jq -se '.[1:] | all(.[]; any(.data_quality[]; .scope=="cfs_throttle" and .status=="ok" and .lost_events==0 and .map_full==0 and .missing_pair==0 and .late_events==0) and any(.window_durations[]; .rule_id=="cpu.cfs_throttle.v1" and .duration_us > 150000) and ((.reasons // []) | index("cgroup_quota_confounded") == null))' "$out/$st.jsonl" >/dev/null
+    done
+else
+    # Stock kernel MUST emit NO cfs_throttle scope at all
+    jq -se 'all(.[]; ([.data_quality[] | select(.scope=="cfs_throttle")] | length) == 0)' "$out/all.jsonl" >/dev/null
+fi
+
+echo "PASS: OLK-6.6 CFS throttle verification ($mode, $(uname -r)), 21 live/saved/replayed windows, zero BPF residuals"

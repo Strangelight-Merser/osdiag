@@ -152,3 +152,11 @@ CPU、块读、回收、futex 与 syscall 的所有权及同核交集要求沿�
 - 配额预算为各可见层正增量之和。祖先计数可能重叠，求和取保守上界。预算足以改变结论时返回 `cgroup_quota_confounded`。引用的证据同时保留原竞争链与组级计数。竞争链本就未达门槛时按原覆盖规则拒判，全部混淆证据仍在 `evidence` 中。
 - 每个相关 CPU 的 `cpu_irq_steal_us` 保存该窗 IRQ、softirq 和 steal 的累计增量（含零）。两种目标架构的 Linux USER_HZ 均为 100。三项分别以 tick 截断，扣除上界给每项预留一个 tick 的量化余量。每个请求在该核可扣的时间限于实际占位。多个核的剩余预算合并检验，迁核时可能保守拒判。预算足以推翻竞争覆盖或相关核整窗占比达到 10% 时返回 `irq_steal_confounded`。若仅合并配额与 IRQ 预算才能推翻竞争，则返回 `cgroup_quota_confounded`，同时引用两类计数。
 - 组路径迁移、配额变化、祖先不可见或相关 CPU 计数不可读会阻止唯一竞争归因。历史录制只能按其中已有的计数复算。
+
+### OLK-6.6 精确 CFS 带宽节流模式（`cpu.cfs_throttle.v1`）
+
+当目标内核包含 `kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch` 暴露的 `sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle` 静态 tracepoint 时，`osdiag` 自动进入精确模式（`doctor.cfs_throttle == "available"`）；原版内核缺少这两个事件时自动回退（`fallback`），不产生 `cfs_throttle` 质量域且行为与历史版本逐字节一致。
+
+- 采集器在挂载前将目标线程叶组及所有可见祖先组的 cgroup2fs inode 写入 `target_cgroups`。`sched_cfs_unthrottle` 先向 ringbuf 输出 40 字节配对事件再删除 `cfs_open` 条目；窗口 cutoff 后用户态先快照 `cfs_open` 再 `Drain()`，对跨窗节流在本窗补齐 `[max(start, window.start), window.end)` 前缀并在结束窗保留完整配对记录。
+- 归因规则 `cpu.cfs_throttle.v1`（`suspected_cause: "cgroup_throttle"`）：对目标线程在核 `c` 上的每段 runnable wait `W`，`W ∩ union(cfs_throttle_span[c])` 计入节流链（并从 `slow_syscall` 剩余耗时中扣除）；仅解冻后的差集 `W \ union(cfs_throttle_span[c])` 与同核非 idle `cpu_run` 求交计入 `cpu.same_core.v1`。
+- 当 `cfs_throttle` 与 `cgroup` 两个质量域均存在且为 `ok`（零丢事件、零满表、零缺配对、零迟到、无 cgroup 层级变更与隐藏祖先）时，`guardCPU` 不再将粗粒度 `cpu.stat` `throttled_usec` 重复扣除到 `cpu.same_core.v1`；`irq_steal_confounded` 与 `cpu_accounting` 守卫保持不变。

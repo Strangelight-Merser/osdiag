@@ -302,6 +302,7 @@
       <select id="guessSelect">
         <option value="normal">正常无异常 (normal)</option>
         <option value="cpu_contention">CPU 同核竞争 (cpu_contention)</option>
+        <option value="cgroup_throttle">CFS 配额节流区间 (cgroup_throttle)</option>
         <option value="cgroup_throttled">cgroup 配额节流 (cgroup_throttled)</option>
         <option value="block_io">块 I/O 延迟抖动 (block_io)</option>
         <option value="direct_reclaim">内存直接/memcg 回收 (direct_reclaim)</option>
@@ -373,6 +374,7 @@ function roleForMetric(m) {
   if (m === 'block_sync_issue_complete') return 'block_io';
   if (m === 'futex_wait_sleep') return 'futex_sleep';
   if (m === 'direct_reclaim') return 'reclaim';
+  if (m === 'cfs_throttle_span') return 'cfs_throttle_span';
   if (m === 'cgroup_throttled') return 'cgroup_throttled';
   if (m === 'cpu_irq_steal_us' || m === 'cpu_irq_steal_exposure') return 'irq_steal';
   if (m && m.startsWith('syscall:')) return 'syscall';
@@ -537,6 +539,7 @@ function renderTimeline(req) {
     { name: '锁 / 内存回收', color: 'var(--t-futex)', segs: [] }
   ];
 
+  const throttleLane = { name: 'CFS 配额节流', color: 'var(--t-sleep)', segs: [] };
   const cumulativeCounters = [];
   req.evidence.forEach(e => {
     if (e.metric === 'cgroup_throttled' || e.metric === 'cpu_irq_steal_us' || e.metric === 'cpu_irq_steal_exposure') {
@@ -545,6 +548,7 @@ function renderTimeline(req) {
     }
     const item = { start_us: e.window.start_us, end_us: e.window.end_us, label: `${e.id}: ${e.metric} (${e.value}µs)` };
     if (e.metric === 'runnable_wakeup' || e.metric === 'runnable_preempt') lanes[1].segs.push(item);
+    else if (e.metric === 'cfs_throttle_span') throttleLane.segs.push(item);
     else if (e.metric === 'cpu_run') lanes[2].segs.push(item);
     else if (e.metric === 'pread64') lanes[3].segs.push(item);
     else if (e.metric === 'pread_sleep') lanes[4].segs.push(item);
@@ -553,6 +557,7 @@ function renderTimeline(req) {
     else if (e.metric === 'futex_wait_sleep' || e.metric === 'direct_reclaim') lanes[7].segs.push(item);
   });
 
+  if (throttleLane.segs.length) lanes.splice(3, 0, throttleLane);
   const tl = document.getElementById('timeline');
   clear(tl);
   lanes.forEach(l => {
@@ -735,6 +740,7 @@ function computeEvidenceScore(v, algoMatchesTruth) {
     });
     const completeChains = new Set();
     if (pickedRoles.has('runnable') && pickedRoles.has('cpu_run')) completeChains.add('cpu');
+    if (pickedRoles.has('runnable') && pickedRoles.has('cfs_throttle_span')) completeChains.add('cgroup_throttle');
     if (pickedRoles.has('pread_or_sleep') && pickedRoles.has('block_io')) completeChains.add('io');
     if (pickedRoles.has('futex_sleep')) completeChains.add('futex');
     pickedSyscalls.forEach(sc => completeChains.add(sc));

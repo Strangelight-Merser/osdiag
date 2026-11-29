@@ -17,12 +17,16 @@ import (
 
 // MonoUS shares CLOCK_MONOTONIC with bpf_ktime_get_ns.
 func MonoUS() int64 {
+	return monoNS() / 1000
+}
+
+func monoNS() int64 {
 	var ts syscall.Timespec
 	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 1, uintptr(unsafe.Pointer(&ts)), 0)
 	if errno != 0 {
 		panic(errno)
 	}
-	return ts.Nano() / 1000
+	return ts.Nano()
 }
 
 type Run struct {
@@ -42,6 +46,9 @@ type Wait struct {
 
 type Probe struct {
 	procTarget     uint32
+	cfsTGID        uint32
+	cfsGroups      []groupCPU
+	cfsClosed      []cfsSpan
 	prevQuality    qualityCounters
 	kernelSymbols  []namedAddress
 	obj            schedObjects
@@ -135,6 +142,10 @@ func start(pid, tid uint32, record bool) (*Probe, error) {
 		p.links = append(p.links, l)
 	}
 	if record {
+		if err := p.attachCFS(); err != nil {
+			p.Close()
+			return nil, err
+		}
 		if err := p.BeginWindow(); err != nil {
 			p.Close()
 			return nil, err
@@ -168,6 +179,10 @@ func (p *Probe) Drain() ([]Wait, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if len(rec.RawSample) == 40 {
+			p.decodeCFSSpan(rec.RawSample)
+			continue
 		}
 		if len(rec.RawSample) == 32 {
 			if err := p.decodeStack(rec.RawSample); err != nil {

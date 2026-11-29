@@ -27,9 +27,13 @@
 ### Q3：如果一个慢请求同时遇到了 `futex` 等待和另一个独立的慢 `syscall`，你们会不会把第二个原因吞掉？
 - **答**：不会。在 `internal/diagnose/decide.go` 中，我们不会用 `if/else` 优先级让 `futex`/`reclaim`/`block_io` 覆盖其他独立原因，而是先对每个候选原因计算其覆盖区间，再从 `syscall` 候选中扣除已被同一包装链解释的重叠区间——**同一系统调用内部触发的等待（如 `futex` 包装自身）不重复计双因，但独立发生的第二慢 `syscall`（如 `futex + poll`、`reclaim + fsync`）会被完整保留并触发 `multiple_supported_causes` 拒判**。
 
-### Q4：为什么看到 cgroup `cpu.stat` 里有 `throttled_usec` 时，不直接判 `attributed / cgroup_throttled`？
-- **答**：因为 Linux cgroup v2 的 `cpu.stat` 是**组级累计计数器**，不包含时间戳和目标线程归属——你无法证明这 10ms 节流到底发生在目标线程身上，还是发生在同组另一个兄弟进程身上。把无时间关联的组计数提升为目标线程的唯一根因，逻辑上是越权的。
-- 因此 osdiag 的策略是**保守上界混淆门控（`canOverturn`）**：在 `cpu_contention` 成立前，假设整窗未定位的 `throttled_usec` 全部恶意落在了最容易推翻覆盖门槛的慢请求（或窗口）竞争区间内；扣除后如果支持率跌破 80%（或 `window.v1` 跌破 20% 门槛），就诚实拒判 `insufficient_evidence / cgroup_quota_confounded` 并同时保留竞争与配额证据。在真实 `make test-cgroup` 对照中：无配额 3/3 窗唯一判 `cpu_contention`，施加祖先 `cpu.max` 配额后 3/3 窗精确拒判 `cgroup_quota_confounded`。
+### Q4：为什么看到 cgroup `cpu.stat` 里有 `throttled_usec` 时，不直接判 `attributed / cgroup_throttled`？你们是怎么真正解决这个内核盲区的？
+- **答**：
+  1. **在原版内核上绝不越权猜结论**：Linux 6.6 原版 cgroup v2 的 `cpu.stat` 是**组级累计计数器**，没有时间戳也没有 CPU/线程归属，无法证明哪段等待是被配额冻住、哪段是被邻居抢占。因此原版内核（`doctor.cfs_throttle == "fallback"`）采用保守上界混淆门控（`canOverturn`），配额预算足以推翻覆盖率时诚实拒判 `cgroup_quota_confounded`。
+  2. **更进一步——我们亲手给 openEuler `OLK-6.6` 内核打了最小调度器补丁**：我们在 `kernel/sched/fair.c` 的 `throttle_cfs_rq()` / `unthrottle_cfs_rq()`（跳过 openEuler 独立 `QOS_THROTTLED` 路径、释放 `cfs_b->lock` 后）新增两个静态 `TRACE_EVENT`：`sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle`（约 140 行补丁，未挂载时 `NOP` 零开销）。
+  3. **同一份二进制自动升级为微秒级精确拆分（实机 A/B 证据）**：在本地编译启动的 `6.6.0.osdiag` openEuler 24.03 ARM64 虚拟机上，对比原版 `6.6.0-28` 与补丁版 `6.6.0.osdiag` 跑同一套未修改 Redis 7.2：
+     - 纯 25% 父组配额（P99 ~72 ms）：原版 **4/4 误判 `slow_syscall`（702 ms）** → 补丁版 **4/4 精确归因 `cgroup_throttle`（712 ms，`syscall` 降至 0.28 ms）**；
+     - 10% / 5% 父组配额 + 同核竞争（P99 飙升 9×–18.8×）：原版 **3/3 盲判单一 `cpu_contention`（872–898 ms）** → 补丁版 **3/3 精确拆解为 `cpu.cfs_throttle.v1`（261 / 577 ms）+ `cpu.same_core.v1`（618 / 315 ms）**，总和严密守恒，且支持 `labs/cfs-throttle.md` 实验四教学复现。
 
 ### Q5：如果一个 10 秒窗口里只发生了一次 47.5ms 的集中硬中断/软中断风暴（只占整窗 0.475%），整窗 10% 门控拦不住怎么办？
 - **答**：这正是我们在第二轮审计中修复的 R2 问题。采集器现在直接记录相关 CPU 的原始 `IRQ + softirq + steal` 绝对微秒增量（而不是只报整窗百分比），并在 `guardCPU()` 中纳入同一套 `canOverturn` 保守上界预算：按核裁剪后，假设该核上未定位的 47.5ms IRQ 增量全部落在那 5 个慢请求的竞争占位区间内，扣除后覆盖率跌破 80%，立即拒判 `irq_steal_confounded`。

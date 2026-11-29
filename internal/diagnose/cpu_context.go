@@ -68,6 +68,8 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 			cores[core] = true
 		}
 	}
+	// qualityReason has already verified the exact stream and its cgroup hierarchy.
+	exact := hasExactThrottle(r.Facts)
 	var quota int64
 	irq := map[uint32]int64{}
 	var quotaIDs, irqIDs []string
@@ -78,7 +80,7 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 			hasIRQTime = true
 		}
 		switch {
-		case e.Metric == CgroupThrottled && owned(r.Victim, e.Object):
+		case !exact && e.Metric == CgroupThrottled && owned(r.Victim, e.Object):
 			quota = addBudget(quota, e.Value)
 			quotaIDs = append(quotaIDs, e.ID)
 		case e.Metric == IRQTime && cores[*e.Object.CPU] && (e.Value > 0 || e.TickUS > 0):
@@ -118,6 +120,9 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 	// and the start of the current read. Charge both uncovered edges in full.
 	var quotaGap, irqGap int64
 	for _, q := range r.DataQuality {
+		if q.Scope == "cgroup" && exact {
+			continue
+		}
 		if q.CounterReads == nil {
 			if r.Origin == "kernel_run" && (q.Scope == "cpu_accounting" || q.Scope == "cgroup") {
 				return unverified(q.Scope)

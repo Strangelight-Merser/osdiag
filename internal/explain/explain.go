@@ -80,6 +80,10 @@ func explainWindow(r diagnose.Report, evMap map[string]diagnose.Evidence, exp Ex
 		exp.ThreadState = fmt.Sprintf("外部观测模式（window.v1）：目标线程（%s）在本窗口的显著墙钟时间花在可运行（runnable）队列等待调度。", victimStr)
 		exp.EvidenceStory = fmt.Sprintf("已配对的 runnable 等待区间与同核非 idle 竞争线程（%s）的调度占位区间高度重叠（不含业务 P99 断言）；引用证据：%s。", peers, formatCitations(exp.CitedIDs))
 		exp.CounterCheck = "将竞争线程移到相邻空闲 CPU 核心（或检查目标 cgroup cpu.max 配额），观察该线程在目标核上的重叠等待是否消失。"
+	case "cgroup_throttle":
+		exp.ThreadState = fmt.Sprintf("目标线程（%s）已就绪，但它所在的 cgroup 或祖先组用尽了该 CPU 上的 CFS 运行配额。", victimStr)
+		exp.EvidenceStory = fmt.Sprintf("窗口内，线程的 runnable 等待与同一 CPU 上观测到的节流区间重叠。这段墙钟时间计入配额节流。引用证据 %s。", formatCitations(exp.CitedIDs))
+		exp.CounterCheck = "保持同核负载不变，仅放宽限额组的 cpu.max，观察就绪等待与节流的重叠时间是否下降。"
 	case "cgroup_throttled":
 		exp.ThreadState = fmt.Sprintf("外部观测模式（window.v1）：目标线程（%s）所在 cgroup 在本窗口触发了 CPU 配额节流（cpu.max），线程即便处于 TASK_RUNNING 也被调度器限流。", victimStr)
 		exp.EvidenceStory = fmt.Sprintf("观测到目标或祖先 cgroup 的 nr_throttled / throttled_usec 增长，说明等待不能单独归咎于同核其他线程；引用证据：%s。", formatCitations(exp.CitedIDs))
@@ -136,6 +140,10 @@ func explainRequest(r diagnose.Report, evMap map[string]diagnose.Evidence, exp E
 		exp.ThreadState = fmt.Sprintf("目标工作线程（%s）处于可运行（TASK_RUNNING / runnable）队列中等待调度，未能及时获得 CPU。", victimStr)
 		exp.EvidenceStory = fmt.Sprintf("慢请求窗口内观测到显著 runnable 等待，且与同核非 idle 竞争线程（%s）的调度占位片段在微秒级高度重叠；典型引用证据：%s。", peers, formatCitations(exp.CitedIDs))
 		exp.CounterCheck = "将竞争线程绑定到相邻空闲 CPU 核心（只改亲和性不减 CPU 负载），目标核竞争交集应降至 0 µs 且工作线程处理 P99 恢复基线。"
+	case "cgroup_throttle":
+		exp.ThreadState = fmt.Sprintf("慢请求期间，目标线程（%s）已经就绪，但所在 cgroup 或祖先组的 CFS 配额已耗尽。", victimStr)
+		exp.EvidenceStory = fmt.Sprintf("在该请求内，runnable 等待与同一 CPU 上的配额节流重叠，重叠时长达到慢请求归因门槛。引用证据 %s。", formatCitations(exp.CitedIDs))
+		exp.CounterCheck = "保留同核竞争线程，仅放宽限额组的 cpu.max，复测请求延迟和节流交集。"
 	case "cgroup_throttled":
 		exp.ThreadState = fmt.Sprintf("目标工作线程（%s）所在 cgroup 触发了 CPU 配额节流（cpu.max），导致线程处于 runnable 却无法被调度。", victimStr)
 		exp.EvidenceStory = fmt.Sprintf("窗口内观测到 cgroup 配额节流增量（throttled_usec），系统拒绝将其误归因为单一邻居线程抢占；典型引用证据：%s。", formatCitations(exp.CitedIDs))

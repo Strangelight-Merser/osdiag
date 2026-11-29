@@ -27,6 +27,81 @@ TABLE(pending, BPF_MAP_TYPE_LRU_HASH, 16384, struct pending);
 TABLE(history, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct history);
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 22); } events SEC(".maps");
 
+/* OLK-6.6 CFS bandwidth events carry the runqueue CPU, which can differ
+ * from the CPU executing a remote unthrottle. The rq lock serializes pairs. */
+struct cfs_key { __u64 cgroup_id; __u32 cpu, pad; };
+struct cfs_counts { __u64 lost_events, map_full, missing_pair; };
+struct cfs_event {
+    __u64 start_ns, end_ns, cgroup_id;
+    __u32 cpu, nr_queued;
+    __u64 throttled_ns;
+};
+_Static_assert(sizeof(struct cfs_event) == 40, "CFS record layout");
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 1024);
+    __type(key, __u64); __type(value, __u8);
+} target_cgroups SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 1024);
+    __type(key, struct cfs_key); __type(value, __u64);
+} cfs_open SEC(".maps");
+TABLE(cfs_quality, BPF_MAP_TYPE_PERCPU_ARRAY, 1, struct cfs_counts);
+TABLE(cfs_attach_ns, BPF_MAP_TYPE_ARRAY, 1, __u64);
+
+SEC("raw_tp/sched_cfs_throttle")
+int osdiag_cfs_throttle(struct bpf_raw_tracepoint_args *ctx)
+{
+    /* TP_PROTO(cgroup_id, cpu, nr_queued, quota, period). */
+    struct cfs_key key = { .cgroup_id = ctx->args[0], .cpu = ctx->args[1] };
+    if (!bpf_map_lookup_elem(&target_cgroups, &key.cgroup_id))
+        return 0;
+    __u64 now = bpf_ktime_get_ns();
+    long err = bpf_map_update_elem(&cfs_open, &key, &now, BPF_NOEXIST);
+    if (err) {
+        __u32 zero = 0;
+        struct cfs_counts *c = bpf_map_lookup_elem(&cfs_quality, &zero);
+        if (c) {
+            if (err == -7) c->map_full++; /* E2BIG: hash at capacity */
+            else if (err == -17) c->missing_pair++; /* duplicate start */
+            else c->lost_events++;
+        }
+        if (err == -17)
+            bpf_map_update_elem(&cfs_open, &key, &now, BPF_EXIST);
+    }
+    return 0;
+}
+
+SEC("raw_tp/sched_cfs_unthrottle")
+int osdiag_cfs_unthrottle(struct bpf_raw_tracepoint_args *ctx)
+{
+    /* TP_PROTO(cgroup_id, cpu, nr_queued, throttled_ns). */
+    struct cfs_key key = { .cgroup_id = ctx->args[0], .cpu = ctx->args[1] };
+    if (!bpf_map_lookup_elem(&target_cgroups, &key.cgroup_id))
+        return 0;
+    __u32 zero = 0;
+    struct cfs_counts *c = bpf_map_lookup_elem(&cfs_quality, &zero);
+    __u64 *opened = bpf_map_lookup_elem(&cfs_open, &key);
+    __u64 now = bpf_ktime_get_ns(), start, duration = ctx->args[3];
+    if (opened) {
+        start = *opened;
+    } else {
+        __u64 *attach = bpf_map_lookup_elem(&cfs_attach_ns, &zero);
+        if (!attach || !*attach || now <= *attach)
+            return 0;
+        if (duration <= now - *attach) {
+            if (c) c->missing_pair++;
+            return 0;
+        }
+        start = *attach;
+    }
+    struct cfs_event e = {start, now, key.cgroup_id, key.cpu, ctx->args[2], duration};
+    if (bpf_ringbuf_output(&events, &e, sizeof(e), 0) && c)
+        c->lost_events++;
+    if (opened)
+        bpf_map_delete_elem(&cfs_open, &key);
+    return 0;
+}
+
 static __always_inline struct counters *stats(void)
 {
     __u32 zero = 0;

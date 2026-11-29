@@ -218,11 +218,25 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 		}
 		cur.at = cutoffTime
 		w := diff(old, cur, top)
+		open, err := p.cfsOpenAt(endUS)
+		if err != nil {
+			return err
+		}
 		w.Waits, err = p.Drain()
 		if err != nil {
 			return err
 		}
 		batch, batchQuality := pending.take(eventBatch{w.Waits, p.intervals, p.samples}, span)
+		if p.ExactCFSThrottle() {
+			// Close the error bracket after the final drain. A failed ring
+			// write removes its open start without producing a completion.
+			counters.cfs, err = p.readCFSCounters()
+			if err != nil {
+				return err
+			}
+			batch.intervals = append(batch.intervals, p.cfsWindow(span, open, &pending, &counters)...)
+			p.cfsClosed = p.cfsClosed[:0]
+		}
 		currentBoundaryError := boundaryErrors(before, counters)
 		if currentBoundaryError || previousBoundaryError {
 			batchQuality.Status = "unavailable"

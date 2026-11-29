@@ -14,6 +14,8 @@ const maxPendingPerKind = 8192
 
 type pendingEvents struct {
 	eventBatch
+	cfs              []cfsSpan
+	cfsDropped       uint64
 	overflow         uint64
 	observationStart int64
 }
