@@ -85,7 +85,7 @@ make test-redis      # 未修改 Redis 7.2 六阶段单变量因果干预演示
 | `internal/web/` | `go:embed` 原生单页盲测 HTML/JS/CSS 与防泄题 HTTP 服务 |
 | `internal/labsvc/` | 单串行绑核教学微服（固定计算 + 对齐 `O_DIRECT` 同步读）与压测录制 |
 | `labs/` | `./labs/run` 统一入口与 `cpu.md`、`io.md`、`blind.md` 三份教学实验指导书 |
-| `docs/` | 设计文档（[DESIGN.md](docs/DESIGN.md)）、模块契约（[CONTRACT.md](docs/CONTRACT.md)）、多场景矩阵（[evaluation-matrix.md](docs/evaluation-matrix.md)）、Redis 干预（[redis-intervention.md](docs/redis-intervention.md)）与答辩手册（[DEFENSE-SCRIPT.md](docs/DEFENSE-SCRIPT.md)） |
+| `docs/` | 设计文档（[DESIGN.md](docs/DESIGN.md)）、模块契约（[CONTRACT.md](docs/CONTRACT.md)）、原生 openEuler 6.6 双架构验收（[openeuler66-verification.md](docs/openeuler66-verification.md)）、多场景矩阵（[evaluation-matrix.md](docs/evaluation-matrix.md)）、Redis 干预（[redis-intervention.md](docs/redis-intervention.md)）与答辩手册（[DEFENSE-SCRIPT.md](docs/DEFENSE-SCRIPT.md)） |
 | `testdata/recordings/` | 5 份 `v1` 录制（`cpu`/`io`/`futex`/`syscall`/`reclaim`）与 2 份 `window.v1` JSONL 录制（`cgroup_confounded`/`redis_intervention`） |
 
 ## 文档与开源协议

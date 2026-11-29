@@ -142,9 +142,9 @@
 - **Redis 7.2 六阶段因果干预**：在未修改源码、零业务埋点的官方 `redis-server 7.2.14` 上，通过 `osdiag observe --pid --tid --diagnose` 配合独立 RESP2 客户端完成 6 阶段单变量因果干预，并归档完整客户端直方图（`testdata/recordings/redis_client_metrics.json`）与 25% 配额边界记录（`testdata/recordings/redis_quota25_boundary.jsonl`、`redis_quota25_mixed_run.tar.gz`，详见 [redis-intervention.md](redis-intervention.md)）。
 - **高压退化与恢复（`make test-stress`）**：在同一采集器实例上先施加高频调度压力，第 3–6 窗真实记录 `lost_events` 并诚实拒判；停止压力后第 7–9 窗平滑恢复 `slow_syscall` 归因，全部 9 窗回放逐字节一致、退出后 BPF 零残留（详见 [stress-recovery.md](stress-recovery.md)）。
 
-### 5.7 当前已知局限与后续补齐计划
-- **架构验证边界**：`linux/amd64` 已通过交叉编译与静态 ELF 校验，原生 ARM64 和 x86_64 openEuler 6.6 的 CO-RE 加载、挂载和运行仍待对应环境实测。
-- **LLM 解释层边界**：按架构规划，可选 LLM 仅作为只读锁定 `Report` JSON 的自然语言翻译器，目前固定 Markdown 模板已完整支撑诊断与教学，不引入外部 API 依赖。
+### 5.7 原生 openEuler 24.03 LTS（Linux 6.6）双架构实机验收与边界说明
+- **双架构原生 6.6 验收已闭环**（详见 [openeuler66-verification.md](openeuler66-verification.md) 与原始证据包 `testdata/evaluation/openeuler66-{arm64,amd64}-evidence.tar.gz`）：预编译静态二进制 `dist/osdiag-linux-arm64` 与 `dist/osdiag-linux-amd64` 均在**无 Go、无 Clang** 的原生 `openEuler 24.03 (LTS)`（内核 `6.6.0-28.0.0.34.oe2403.aarch64` 与 `6.6.0-28.0.0.34.oe2403.x86_64`，原生 4.7/4.8 MiB BTF，统一 `cgroup2fs`）上 **6/6 全部通过**（`doctor` 14 探针实载/挂载/卸载、`smoke`、7 份归档逐字节 `replay`、`external_live`、`cgroup_quota` 无配额 3/3 `cpu_contention` vs 祖先配额 3/3 `cgroup_quota_confounded`、退出后 `osdiag` BPF 对象零残留）。
+- **验证与功能边界**：性能开销 4 档基准与 Redis 吞吐实测在 HVF/LinuxKit 硬件虚拟化环境测得（软件仿真 x86_64 TCG 不用于性能压测）；可选 LLM 解释层仅作为只读锁定 `Report` JSON 的自然语言翻译器，严禁参与根因裁定。
 
 ---
 

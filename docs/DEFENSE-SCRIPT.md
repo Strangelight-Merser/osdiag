@@ -51,7 +51,7 @@
 - **答**：可以。`osdiag observe --pid <PID> --tid <TID> --diagnose` 使用独立的 `window.v1` 口径（明确区别于带请求埋点的 `v1` 口径，绝不把窗口阻塞占比混称为请求 P99）：每秒统计目标线程的墙钟分布并套用相同的确定性归因与混淆门控，支持实时输出 JSONL、落盘保存和离线逐字节一致 `replay`。
 
 ### Q9：你们在 x86_64 和原生 openEuler 6.6 上实测了吗？
-- **答**：**如实边界**：目前全部内核探针实测、4 档开销基准、cgroup 对照与回归均在 openEuler 24.03 LTS 容器用户态 + ARM64 LinuxKit 6.12.76 内核上完成；`linux/amd64` 产物已完成静态交叉编译与 `readelf` 精确架构/零动态库校验，原生 openEuler 24.03（Linux 6.6）x86_64 与 arm64 真机的 CO-RE 加载实测列为提交前必过门禁（未跑通前绝不在报告中宣称已完成）。
+- **答**：**已完成双架构原生 openEuler 24.03 LTS（Linux 6.6）实机验收**（详见 [openeuler66-verification.md](openeuler66-verification.md)）。我们在两台未装 Go/Clang 的原生 `openEuler 24.03 (LTS)` 虚拟机上（`6.6.0-28.0.0.34.oe2403.aarch64` 与 `6.6.0-28.0.0.34.oe2403.x86_64`，原生 4.7/4.8 MiB BTF，统一 `cgroup2fs`）直接运行预编译静态单二进制，**双架构 6/6 全通过**：`doctor`（14 个 tracepoint 实载与基础/定向两档挂载）、`smoke`、全部 7 份归档逐字节 `replay`、`external_live`（未修改 Python 80ms 休眠 + 退出检测）、`cgroup_quota`（无配额 3/3 `cpu_contention` vs 祖先配额 3/3 `cgroup_quota_confounded`）及退出后 `osdiag` BPF 零残留，完整原始日志包已归档于 `testdata/evaluation/openeuler66-{arm64,amd64}-evidence.tar.gz`。同时如实说明：x86_64 为 TCG 仿真故仅验功能/CO-RE/归因与清理，4 档性能开销与 Redis 吞吐在硬件虚拟化环境测得。
 
 ### Q10：你们如何规范使用并披露 AI 辅助开发？
 - **答**：遵循华东区域赛《章程》透明披露要求，我们在 `AGENTS.md` 中强制要求每次 AI 辅助提交都包含 4 行标准 Git trailer（`AI-Assisted-By`、`AI-Scope`、`Human-Review`、`Verification`），并通过 `./scripts/gen_ai_disclosure.sh HEAD` 自动从 Git 历史汇总生成 [DESIGN.md](file:///Users/huaiyi/Documents/operation%20system/docs/DESIGN.md) 第 8.2 节的完整披露表；所有核心算法与探针均经过独立对抗审计（[AUDIT-GPT-PRO.md](file:///Users/huaiyi/Documents/operation%20system/docs/AUDIT-GPT-PRO.md)、[AUDIT-GPT-PRO-R2.md](file:///Users/huaiyi/Documents/operation%20system/docs/AUDIT-GPT-PRO-R2.md)）与真实内核验证。
