@@ -131,6 +131,28 @@ func TestR5RejectionScoringBoundariesAndR3StrictEvidenceIDs(t *testing.T) {
 	if strings.Join(v6.RequiredRoles, ",") != wantRoles {
 		t.Fatalf("R5 bypass #3 failed: expected RequiredRoles=%s, got %v", wantRoles, v6.RequiredRoles)
 	}
+	// R5 P1-A: real cgroup_confounded.jsonl row 7 (joint quota + IRQ budget) must ALSO require irq_steal.
+	if len(cgCases) >= 7 {
+		v7 := buildVerdict(cgCases[6])
+		wantRoles7 := "runnable,cpu_run,cgroup_throttled,irq_steal"
+		if strings.Join(v7.RequiredRoles, ",") != wantRoles7 {
+			t.Fatalf("R5 P1-A failed: row 7 joint budget expected RequiredRoles=%s, got %v", wantRoles7, v7.RequiredRoles)
+		}
+	}
+	// R5 P1-B: sched unavailable + optional cgroup unavailable must only list "sched" in DegradedScopes.
+	p1bPath := filepath.Join(tmp, "sched_and_cgroup_unavail.jsonl")
+	p1bLine := `{"schema_version":1,"ruleset":"window.v1","origin":"test_fixture","window":{"start_us":0,"end_us":1000000},"victim":{"tid":42},"evidence":[{"id":"e1","object":{"tid":42},"window":{"start_us":0,"end_us":900000},"metric":"syscall:clock_nanosleep","value":900000,"unit":"us","samples":1,"sources":["raw_syscalls:sys_enter"]}],"data_quality":[{"scope":"sched","status":"unavailable","lost_events":0,"map_full":0,"missing_pair":0,"reasons":["probe_failed"]},{"scope":"block","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"syscall","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"reclaim","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"futex","status":"ok","lost_events":0,"map_full":null,"missing_pair":0,"reasons":[]},{"scope":"cgroup","status":"unavailable","lost_events":null,"map_full":null,"missing_pair":null,"reasons":["no_cgroup"]}]}`
+	if err := os.WriteFile(p1bPath, []byte(p1bLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p1bCases, err := LoadFiles([]string{p1bPath}, false, "", nil, false)
+	if err != nil {
+		t.Fatalf("LoadFiles p1b: %v", err)
+	}
+	vp1b := buildVerdict(p1bCases[0])
+	if len(vp1b.DegradedScopes) != 1 || vp1b.DegradedScopes[0] != "sched" {
+		t.Fatalf("R5 P1-B failed: expected DegradedScopes=[sched], got %v", vp1b.DegradedScopes)
+	}
 
 	// 3) R3-P2: uncited same-metric interval with a stack must NOT count toward ValidCauseSamples.
 	// Use a direct Report where e-cited is in EvidenceIDs and e-uncited (same metric) is NOT cited.

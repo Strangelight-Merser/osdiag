@@ -103,7 +103,7 @@
 
 另单独运行同核 vs 异核对照（`make test-cpu`，每阶段 10 秒）：基线 P99 **408 µs**；同核干扰（TID 21476）P99 飙升至 **4,344 µs**、注入线程覆盖 **4,992,188 / 4,992,791 µs（99.99%）** runnable 等待，并捕获 2,997 µs 无新 wakeup 抢占片段；异核干扰（CPU 3 实耗 9.978s CPU）P99 仍为 **410 µs**、重叠 **0 µs**。
 
-同核竞争与祖先配额的独立对照使用 `make test-cgroup`。目标与竞争者固定在 CPU 2。无限额的三个正式窗均唯一归因为 `cpu_contention`，同核占位分别为 501,896、498,011、501,060 µs。仅将目标祖先的 `cpu.max` 设置为 `20000 100000` 后，三个正式窗均引用竞争与节流证据，拒判为 `cgroup_quota_confounded`。三窗的组级节流增量分别为 599,468、599,584、599,642 µs。归档依次保留无限额、有配额两组各四行，组内首行为挂载预热。对全部八行执行 `osdiag replay --format jsonl` 与现场报告逐字节一致。[cgroup 对照录制](../testdata/recordings/cgroup_confounded.jsonl)
+同核竞争与祖先配额的独立对照使用 `make test-cgroup`。目标与竞争者固定在 CPU 2。无限额的三个正式窗均唯一归因为 `cpu_contention`，同核占位分别为 495,001、502,926、498,893 µs。仅将目标祖先的 `cpu.max` 设置为 `20000 100000` 后，三个正式窗均拒判为 `cgroup_quota_confounded`（第 7 行由 quota 与 IRQ 量化上界联合推翻，并同时引用两类计数）。三窗的组级节流增量分别为 599,811、594,057、599,461 µs。归档依次保留无限额、有配额两组各四行，组内首行为挂载预热。对全部八行执行 `osdiag replay --format jsonl` 与现场报告逐字节一致。[cgroup 对照录制](../testdata/recordings/cgroup_confounded.jsonl)
 
 ### 5.2 futex、syscall、direct_reclaim 与短时采栈实测（`make test-w2`）
 | 场景 | 真内核结果 | 采栈结果（5s 窗 / 30s 冷却） | 录制文件 |
