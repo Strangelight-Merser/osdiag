@@ -29,11 +29,11 @@
 
 ### Q4：为什么看到 cgroup `cpu.stat` 里有 `throttled_usec` 时，不直接判 `attributed / cgroup_throttled`？你们是怎么真正解决这个内核盲区的？
 - **答**：
-  1. **在原版内核上绝不越权猜结论**：Linux 6.6 原版 cgroup v2 的 `cpu.stat` 是**组级累计计数器**，没有时间戳也没有 CPU/线程归属，无法证明哪段等待是被配额冻住、哪段是被邻居抢占。因此原版内核（`doctor.cfs_throttle == "fallback"`）采用保守上界混淆门控（`canOverturn`），配额预算足以推翻覆盖率时诚实拒判 `cgroup_quota_confounded`。
-  2. **更进一步——我们亲手给 openEuler `OLK-6.6` 内核打了最小调度器补丁**：我们在 `kernel/sched/fair.c` 的 `throttle_cfs_rq()` / `unthrottle_cfs_rq()`（跳过 openEuler 独立 `QOS_THROTTLED` 路径、释放 `cfs_b->lock` 后）新增两个静态 `TRACE_EVENT`：`sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle`（约 140 行补丁，未挂载时 `NOP` 零开销）。
-  3. **同一份二进制自动升级为微秒级精确拆分（实机 A/B 证据）**：在本地编译启动的 `6.6.0.osdiag` openEuler 24.03 ARM64 虚拟机上，对比原版 `6.6.0-28` 与补丁版 `6.6.0.osdiag` 跑同一套未修改 Redis 7.2：
-     - 纯 25% 父组配额（P99 ~72 ms）：原版 **4/4 误判 `slow_syscall`（702 ms）** → 补丁版 **4/4 精确归因 `cgroup_throttle`（712 ms，`syscall` 降至 0.28 ms）**；
-     - 10% / 5% 父组配额 + 同核竞争（P99 飙升 9×–18.8×）：原版 **3/3 盲判单一 `cpu_contention`（872–898 ms）** → 补丁版 **3/3 精确拆解为 `cpu.cfs_throttle.v1`（261 / 577 ms）+ `cpu.same_core.v1`（618 / 315 ms）**，总和严密守恒，且支持 `labs/cfs-throttle.md` 实验四教学复现。
+  1. **在原版内核上绝不越权猜结论**：Linux 6.6 原版 cgroup v2 的 `cpu.stat` 是**组级累计计数器**，没有时间戳也没有 CPU/线程归属。因此原版内核（`doctor.cfs_throttle == "fallback"`）采用两重保守门控：既对同核竞争用 `canOverturn` 做上界混淆检验（足以推翻时拒判 `cgroup_quota_confounded`），又从独立 `slow_syscall` 中扣除全部已知 `runnable` 等待（纯 25% 配额下 4/4 保守拒判 `insufficient_coverage`，不误判 `slow_syscall`）。
+  2. **更进一步——我们亲手给 openEuler `OLK-6.6` 内核打了最小调度器补丁**：在 `kernel/sched/fair.c` 的 `throttle_cfs_rq()` / `unthrottle_cfs_rq()`（跳过 openEuler 独立 `QOS_THROTTLED` 路径、释放 `cfs_b->lock` 后）新增两个静态 `TRACE_EVENT`：`sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle`（约 140 行补丁，未挂载时 `NOP`），并联动内核已有 `cgroup:cgroup_attach_task` 防止窗内 `A→B→A` 迁组误归因（已实机验证 `olk66_aba_migration.jsonl` 准确拒判 `cgroup_unverified`）。
+  3. **同一份二进制自动升级为同一窗口微秒级三项分解（实机 A/B 证据）**：在本地编译启动的 `6.6.0.osdiag` openEuler 24.03 ARM64 虚拟机上，按同一窗口恒等式 $W = (W \cap T) \;\dot\cup\; ((W \setminus T) \cap R) \;\dot\cup\; ((W \setminus T) \setminus R)$ 对比原版与补丁版跑同一套未修改 Redis 7.2：
+     - 纯 25% 父组配额（P99 ~72 ms）：原版 **4/4 保守拒判 `insufficient_coverage`** → 补丁版 **4/4 精确归因 `cgroup_throttle`**（单窗 1：`703,982 = 702,649 + 0 + 1,333 µs`）；
+     - 10% / 5% 父组配额 + 同核竞争：原版 3/3 仅见单因 `cpu_contention` → 补丁版 **3/3 精确拆出双因 `multiple_supported_causes`**（C 窗 1：`874,256 = 238,219 + 636,037 µs`；D 窗 1：`895,759 = 571,183 + 324,576 µs`），同补丁内核 4 轮探针开关吞吐均值变化 **-0.62%**；且前端盲测通过核心 `valid_relations` 检验真实区间交集，并在 `labs/cfs-throttle.md` 纳入 `A→B→A` 迁组与不相交证据两道反例题。
 
 ### Q5：如果一个 10 秒窗口里只发生了一次 47.5ms 的集中硬中断/软中断风暴（只占整窗 0.475%），整窗 10% 门控拦不住怎么办？
 - **答**：这正是我们在第二轮审计中修复的 R2 问题。采集器现在直接记录相关 CPU 的原始 `IRQ + softirq + steal` 绝对微秒增量（而不是只报整窗百分比），并在 `guardCPU()` 中纳入同一套 `canOverturn` 保守上界预算：按核裁剪后，假设该核上未定位的 47.5ms IRQ 增量全部落在那 5 个慢请求的竞争占位区间内，扣除后覆盖率跌破 80%，立即拒判 `irq_steal_confounded`。

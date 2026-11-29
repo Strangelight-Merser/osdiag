@@ -6,7 +6,7 @@
 
 ## 核心特点
 
-- **openEuler OLK-6.6 最小调度器内核补丁 + 双模式无缝降级**：针对原版 Linux 6.6 缺少 CFS 带宽限流静态事件导致的盲区，提供基于 `6.6.0-28.0.0.34.oe2403` 的 140 行最小内核补丁（[kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch](kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)），在 `kernel/sched/fair.c` 暴露 `sched:sched_cfs_throttle` / `sched:sched_cfs_unthrottle`。同一份静态二进制启动时自动探测：在原版内核走 `fallback` 零依赖兼容；在补丁内核自动启用 `available` 精确模式，实现纯 25% 配额准确归因 `cgroup_throttle`（消除原版 `slow_syscall` 误判）及 10%/5% 混部下 `cpu.cfs_throttle.v1` 与 `cpu.same_core.v1` 微秒级拆分（详见[OLK-6.6 补丁与 A/B 实机对照](docs/olk66-cfs-throttle.md)）。
+- **openEuler OLK-6.6 最小调度器内核补丁 + 双模式无缝降级**：针对原版 Linux 6.6 缺少 CFS 带宽限流静态事件导致的盲区，提供基于 `6.6.0-28.0.0.34.oe2403` 的 140 行最小内核补丁（[kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch](kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)），在 `kernel/sched/fair.c` 暴露 `sched:sched_cfs_throttle` / `sched:sched_cfs_unthrottle`，并联动 `cgroup:cgroup_attach_task` 防止窗内 `A→B→A` 迁组误归因。同一份静态二进制启动时自动探测：在原版内核走 `fallback` 保守兼容（扣除全部已知 runnable，避免纯配额误报 `slow_syscall`）；在补丁内核自动启用 `available` 精确模式，实现纯 25% 配额准确归因 `cgroup_throttle` 及 10%/5% 混部下同一窗口 `cpu.cfs_throttle.v1` 与 `cpu.same_core.v1` 精确三项拆分（详见[OLK-6.6 补丁与 A/B 实机对照](docs/olk66-cfs-throttle.md)）。
 - **单二进制零依赖跨架构交付**：通过 `bpf2go` 在构建期嵌入 CO-RE eBPF 字节码，产出 `linux/arm64`（~9.8 MB）与 `linux/amd64`（~9.8 MB）静态 ELF，目标 openEuler 机器免装 Go、Clang 或 Python。
 - **五类典型异常全覆盖 + 异常触发短时采栈**：
   1. CPU 调度延迟与同核竞争（`sched_wakeup(_new)` + `TASK_RUNNING` 抢占切出双起点）
