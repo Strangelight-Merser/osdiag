@@ -30,4 +30,6 @@ sudo make modules_install install
 ls /sys/kernel/tracing/events/sched/sched_cfs_{throttle,unthrottle}/format
 ```
 
-精确模式下，`cpu.cfs_throttle.v1` 只统计与同核 runnable wait 重叠的节流时间，剩余等待才参与同核竞争归因。节流跨越窗口边界时，当前窗口记录从本窗内的节流起点到窗口末尾的区间。收到解除节流事件的窗口保留完整配对记录，归因时只计算与本窗口重叠的部分。
+精确模式下，`cpu.cfs_throttle.v1` 仅适用于受 CFS 带宽控制的 fair-class 线程，且只统计与同核 runnable wait 重叠的节流时间，剩余等待才参与同核竞争归因。采集器同时挂载内核已有的 `cgroup:cgroup_attach_task` 跟踪成员迁组，防止窗内 `A→B→A` 迁组把其他组的节流误归给目标线程。节流跨越窗口边界时，当前窗口记录从本窗内的节流起点到窗口末尾的区间；收到解除节流事件的窗口保留完整配对记录，归因时只计算与本窗口重叠的部分。
+
+**首窗未知初始状态边界**：`throttled_ns` 是 CFS 记账时长。若挂载前某 `cfs_rq` 已节流但当时 `nr_running == 0`、挂载后才有任务入队导致 `throttled_clock` 晚于真实节流起点，解除节流时 `throttled_ns <= now - attach_ns` 会使首窗保守计入 `missing_pair` 并拒判，不产生错误归因。

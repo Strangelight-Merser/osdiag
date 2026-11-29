@@ -155,8 +155,13 @@ CPU、块读、回收、futex 与 syscall 的所有权及同核交集要求沿�
 
 ### OLK-6.6 精确 CFS 带宽节流模式（`cpu.cfs_throttle.v1`）
 
-当目标内核包含 `kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch` 暴露的 `sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle` 静态 tracepoint 时，`osdiag` 自动进入精确模式（`doctor.cfs_throttle == "available"`）；原版内核缺少这两个事件时自动回退（`fallback`），不产生 `cfs_throttle` 质量域且行为与历史版本逐字节一致。
+当目标内核包含 `kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch` 暴露的 `sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle` 静态 tracepoint，且支持 `cgroup:cgroup_attach_task` 成员变更跟踪时，`osdiag` 自动进入精确模式（`doctor.cfs_throttle == "available"`）；原版内核缺少这两个事件时自动回退（`fallback`），不产生 `cfs_throttle` 质量域。精确模式仅适用于受 CFS 带宽控制（`SCHED_NORMAL`/`SCHED_BATCH`）约束的线程。
 
-- 采集器在挂载前将目标线程叶组及所有可见祖先组的 cgroup2fs inode 写入 `target_cgroups`。`sched_cfs_unthrottle` 先向 ringbuf 输出 40 字节配对事件再删除 `cfs_open` 条目；窗口 cutoff 后用户态先快照 `cfs_open` 再 `Drain()`，对跨窗节流在本窗补齐 `[max(start, window.start), window.end)` 前缀并在结束窗保留完整配对记录。
-- 归因规则 `cpu.cfs_throttle.v1`（`suspected_cause: "cgroup_throttle"`）：对目标线程在核 `c` 上的每段 runnable wait `W`，`W ∩ union(cfs_throttle_span[c])` 计入节流链（并从 `slow_syscall` 剩余耗时中扣除）；仅解冻后的差集 `W \ union(cfs_throttle_span[c])` 与同核非 idle `cpu_run` 求交计入 `cpu.same_core.v1`。
-- 当 `cfs_throttle` 与 `cgroup` 两个质量域均存在且为 `ok`（零丢事件、零满表、零缺配对、零迟到、无 cgroup 层级变更与隐藏祖先）时，`guardCPU` 不再将粗粒度 `cpu.stat` `throttled_usec` 重复扣除到 `cpu.same_core.v1`；`irq_steal_confounded` 与 `cpu_accounting` 守卫保持不变。
+- **成员归属证明（防窗内 `A→B→A` 误归因）**：采集器在挂载前将目标线程叶组及所有可见祖先组的 cgroup2fs inode 写入 `target_cgroups`，并同步挂载 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`）记录目标线程或所属线程组（`threadgroup=true`）的迁组计数。只要窗口内或边界处发生迁组（即使起止端点均为同一组 `A`），`cgroup` 质量域标为 `unavailable / cgroup_membership_changed`，核心拒判 `cgroup_unverified`。每条 `cfs_throttle_span` 证据通过 `object.cgroup_id` 保留原始被限组 ID 以便事后审计。
+- **跨窗截断与首窗未知起点边界**：`sched_cfs_unthrottle` 先向 ringbuf 输出 40 字节配对事件再删除 `cfs_open` 条目；窗口 cutoff 后用户态先快照 `cfs_open` 再 `Drain()`，对跨窗节流在本窗补齐 `[max(start, window.start), window.end)` 前缀并在结束窗保留完整配对记录。若挂载前某 `cfs_rq` 已处于节流状态但当时 `nr_running == 0`（挂载后才有任务入队导致 `throttled_clock` 晚于真实节流起点），首窗可能保守计入 `missing_pair` 并拒判，不错误归因。
+- **区间拆分与独立 `slow_syscall` 扣减**：
+  - 对目标线程在核 `c` 上的每段 runnable wait `W`，同一窗口内的精确恒等分解为：
+    `W = (W ∩ T) ⊔ ((W \ T) ∩ R) ⊔ ((W \ T) \ R)`，其中 `T = union(cfs_throttle_span[c])`、`R` 为非 idle 同核竞争运行片段。
+  - `W ∩ T` 归入 `cpu.cfs_throttle.v1`（`suspected_cause: "cgroup_throttle"`）；仅解冻后的差集 `W \ T` 与 `R` 求交计入 `cpu.same_core.v1`。
+  - 无论处于 `fallback` 还是 `available` 模式，所有已观测的 `runnable` 等待区间（含未被同核邻居或精确节流覆盖的部分）均从独立 `slow_syscall` 剩余耗时中扣除，避免把未定位调度等待误判为独立系统调用阻塞（原始 `syscall:<name>` 驻留区间仍完整保留在 `Facts.Evidence`）。
+- **门控与盲测关系评分**：当 `cfs_throttle` 与 `cgroup` 两个质量域均存在且为 `ok`（零丢事件、零满表、零缺配对、零迟到、无窗内迁组与隐藏祖先）时，`guardCPU` 不再将粗粒度 `cpu.stat` `throttled_usec` 重复扣除到 `cpu.same_core.v1`；`irq_steal_confounded` 与 `cpu_accounting` 守卫保持不变。前端盲测评分基于核心输出的 `valid_relations` 校验证据间的真实同核正交集关系（`cpu` 关系还须在扣除全部权威 CFS 节流区间后仍有正余量），防止用不相交角色组合绕过评分。
