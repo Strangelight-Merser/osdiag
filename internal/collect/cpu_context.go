@@ -22,6 +22,7 @@ type cpuContext struct {
 	groupRead, coreRead diagnose.Span // absolute CLOCK_MONOTONIC microseconds
 	hiddenAncestors     bool
 	cfsHierarchyChanged bool
+	cfsMigrations       uint64
 	groups              []groupCPU // target first, followed by each visible ancestor
 	cores               map[uint32]cpuTicks
 }
@@ -163,11 +164,11 @@ func coreCounters() map[uint32]cpuTicks {
 	return out
 }
 
-func (p *Probe) readCPUContext() cpuContext {
+func (p *Probe) readCPUContext(migrations uint64) cpuContext {
 	if p.procTarget == 0 {
 		return cpuContext{}
 	}
-	c := cpuContext{originUS: p.OriginUS}
+	c := cpuContext{originUS: p.OriginUS, cfsMigrations: migrations}
 	c.groupRead.StartUS = MonoUS()
 	groups, err := groupCounters(p.procTarget)
 	c.groupRead.EndUS = MonoUS()
@@ -189,7 +190,9 @@ func counterReads(old, cur diagnose.Span, origin int64) *diagnose.CounterReads {
 
 func appendCPUContext(f *diagnose.Facts, old, cur cpuContext) {
 	q := diagnose.Quality{CounterReads: counterReads(old.groupRead, cur.groupRead, cur.originUS), Scope: "cgroup", Status: "ok", Reasons: []string{}}
-	if old.cfsHierarchyChanged || cur.cfsHierarchyChanged {
+	if cur.cfsMigrations != old.cfsMigrations {
+		q.Status, q.Reasons = "unavailable", []string{"cgroup_membership_changed"}
+	} else if old.cfsHierarchyChanged || cur.cfsHierarchyChanged {
 		q.Status, q.Reasons = "unavailable", []string{"cgroup_hierarchy_changed"}
 	} else if len(old.groups) == 0 || len(cur.groups) != len(old.groups) {
 		q.Status, q.Reasons = "unavailable", []string{"cgroup_hierarchy_unverified"}

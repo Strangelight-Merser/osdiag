@@ -85,7 +85,7 @@ func read(p *Probe) (snapshot, error) {
 	s := snapshot{threads: make(map[uint32]schedThreadCount)}
 	var err error
 	if p.procTarget != 0 && p.faultPath == "" {
-		s.context = p.readCPUContext()
+		s.context = p.readCPUContext(0)
 	}
 	s.total, s.q, err = p.totals()
 	if err != nil {
@@ -234,6 +234,7 @@ func ObserveWindows(ctx context.Context, out io.Writer, windows, top int, pid, t
 			if err != nil {
 				return err
 			}
+			counters.context.cfsMigrations = counters.cfs.Migrations
 			batch.intervals = append(batch.intervals, p.cfsWindow(span, open, &pending, &counters)...)
 			p.cfsClosed = p.cfsClosed[:0]
 		}

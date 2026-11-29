@@ -274,6 +274,7 @@ func requestChains(req Evidence, all []Evidence, v Object, specificMinimum int64
 		}
 		explained = append(explained, chain.spans...)
 	}
+	explained = append(explained, runnable...)
 	explained = union(explained)
 	linkedReads = union(linkedReads)
 	for _, call := range syscalls {

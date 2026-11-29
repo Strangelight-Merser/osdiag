@@ -9,10 +9,11 @@ type Span struct {
 }
 
 type Object struct {
-	TGID   *uint32 `json:"tgid,omitempty"`
-	TID    *uint32 `json:"tid,omitempty"`
-	CPU    *uint32 `json:"cpu,omitempty"`    // CPU 0 合法，指针 nil 表示未知
-	Device string  `json:"device,omitempty"` // major:minor
+	CgroupID *uint64 `json:"cgroup_id,omitempty"`
+	TGID     *uint32 `json:"tgid,omitempty"`
+	TID      *uint32 `json:"tid,omitempty"`
+	CPU      *uint32 `json:"cpu,omitempty"`    // CPU 0 合法，指针 nil 表示未知
+	Device   string  `json:"device,omitempty"` // major:minor
 }
 
 type Evidence struct {

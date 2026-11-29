@@ -29,7 +29,7 @@ func TestCFSSpanWindow(t *testing.T) {
 	var quality qualityCounters
 	start := p.cfsClosed[0].cfsStart
 	first := p.cfsWindow(now, map[cfsStart]bool{start: true}, &pending, &quality)
-	if len(first) != 1 || first[0].Window != (diagnose.Span{StartUS: 90, EndUS: 100}) || first[0].Value != 10 || len(pending.cfs) != 1 || quality.cfsLate != 0 || cfsWindowQuality(qualityCounters{}, quality).Status != "ok" {
+	if len(first) != 1 || first[0].Object.CgroupID == nil || *first[0].Object.CgroupID != 57 || first[0].Window != (diagnose.Span{StartUS: 90, EndUS: 100}) || first[0].Value != 10 || len(pending.cfs) != 1 || quality.cfsLate != 0 || cfsWindowQuality(qualityCounters{}, quality).Status != "ok" {
 		t.Fatal("incorrect first-window projection", first, pending, quality)
 	}
 	p.cfsClosed = nil
@@ -42,7 +42,7 @@ func TestCFSSpanWindow(t *testing.T) {
 		t.Fatal(f, err)
 	}
 	e := f.Evidence[0]
-	if e.Object.CPU == nil || *e.Object.CPU != 0 || *e.Object.TGID != 31 || *e.Object.TID != 37 ||
+	if e.Object.CgroupID == nil || *e.Object.CgroupID != 57 || e.Object.CPU == nil || *e.Object.CPU != 0 || *e.Object.TGID != 31 || *e.Object.TID != 37 ||
 		e.Window != (diagnose.Span{StartUS: 90, EndUS: 110}) || e.Value != 20 || e.Samples != 1 || e.Unit != "us" ||
 		e.Metric != diagnose.CFSThrottleSpan || !reflect.DeepEqual(e.Sources, []string{"sched:sched_cfs_throttle", "sched:sched_cfs_unthrottle"}) {
 		t.Fatalf("decoded span %+v", e)
@@ -173,6 +173,36 @@ func TestCFSHierarchyChangedSinceAttach(t *testing.T) {
 	}
 }
 
+func TestCFSMembershipEpoch(t *testing.T) {
+	a := cpuContext{groups: []groupCPU{{inode: 41}}, cfsMigrations: 7}
+	for _, tc := range []struct {
+		name  string
+		end   uint64
+		moves uint64
+	}{
+		{"single A to B", 42, 1},
+		{"round trip A to B to A", 41, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := cpuContext{groups: []groupCPU{{inode: tc.end}}, cfsHierarchyChanged: tc.end != 41, cfsMigrations: 7 + tc.moves}
+			var f diagnose.Facts
+			appendCPUContext(&f, a, b)
+			q := f.DataQuality[0]
+			if q.Status != "unavailable" || !reflect.DeepEqual(q.Reasons, []string{"cgroup_membership_changed"}) || len(q.Cgroups) != 0 {
+				t.Fatal(q)
+			}
+		})
+	}
+}
+
+func TestCFSMigrationAtCutoff(t *testing.T) {
+	before := qualityCounters{cfs: schedCfsCounts{Migrations: 7}}
+	after := qualityCounters{cfs: schedCfsCounts{Migrations: 8}}
+	if !boundaryErrors(before, after) || boundaryErrors(after, after) {
+		t.Fatal("a migration inside the cutoff bracket must invalidate adjoining windows")
+	}
+}
+
 // Run the actual raw_tp programs with synthetic tracepoint arguments on Linux.
 // This checks the wire ABI, filtering and pairing independently of an OLK patch.
 func TestCFSRawPrograms(t *testing.T) {
@@ -198,6 +228,8 @@ func TestCFSRawPrograms(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// An unreadable task pointer must invalidate membership, even without a TID match.
+	run(p.obj.OsdiagCgroupAttach, []uint64{0, 0, 0, 0})
 	open := p.obj.OsdiagCfsThrottle
 	close := p.obj.OsdiagCfsUnthrottle
 	run(open, []uint64{group + 1, 5, 2, 25000, 100000})
@@ -224,7 +256,10 @@ func TestCFSRawPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(close, []uint64{group, 4, 1, ^uint64(0)}) // in flight at attachment
-	run(close, []uint64{group, 4, 1, 0})          // genuinely missing
+	run(close, []uint64{group, 4, 1, 0}) // genuinely missing
+	// A pre-attach empty runqueue can report zero throttled task time.
+	// Discard the unpaired end and degrade the first window.
+	run(close, []uint64{group, 4, 0, 0})
 	if err = p.reader.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +282,7 @@ func TestCFSRawPrograms(t *testing.T) {
 		t.Fatal("unexpected event", err)
 	}
 	q, err := p.readProbeCounters()
-	if err != nil || q.cfs != (schedCfsCounts{MissingPair: 1}) {
+	if err != nil || q.cfs != (schedCfsCounts{MissingPair: 2, Migrations: 1}) || cfsWindowQuality(qualityCounters{}, q).Status != "partial" {
 		t.Fatal(q.cfs, err)
 	}
 	it = p.obj.CfsOpen.Iterate()

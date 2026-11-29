@@ -8,14 +8,19 @@ import (
 	"sort"
 	"syscall"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"osdiag/internal/diagnose"
 )
 
-// ExactCFSThrottle reports whether both probes are attached to this target.
+// ExactCFSThrottle reports whether the exact-mode probes are attached to this target.
 func (p *Probe) ExactCFSThrottle() bool { return len(p.cfsGroups) != 0 }
 
 func (p *Probe) attachCFS() error {
+	id, err := readTask(0, p.procTarget)
+	if err != nil {
+		return err
+	}
 	groups, _ := groupCounters(p.procTarget)
 	if len(groups) == 0 {
 		return nil
@@ -30,31 +35,43 @@ func (p *Probe) attachCFS() error {
 			return fmt.Errorf("populate target_cgroups: %w", err)
 		}
 	}
-	// Attach the closing hook first. It ignores unmatched ends until the
-	// opening hook has also been installed and the attach timestamp published.
-	end, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "sched_cfs_unthrottle", Program: p.obj.OsdiagCfsUnthrottle})
-	if errors.Is(err, syscall.ENOENT) {
-		return nil
+	if err := p.obj.CfsTargetTgid.Put(uint32(0), id.tgid); err != nil {
+		return fmt.Errorf("populate cfs_target_tgid: %w", err)
 	}
-	if err != nil {
-		return fmt.Errorf("attach sched_cfs_unthrottle: %w", err)
-	}
-	start, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "sched_cfs_throttle", Program: p.obj.OsdiagCfsThrottle})
-	if err != nil {
-		end.Close()
+	var links []link.Link
+	defer func() {
+		if !p.ExactCFSThrottle() {
+			for _, l := range links {
+				l.Close()
+			}
+		}
+	}()
+	// The close hook ignores unmatched ends until the attach time is published.
+	for _, hook := range []struct {
+		name string
+		prog *ebpf.Program
+	}{
+		{"sched_cfs_unthrottle", p.obj.OsdiagCfsUnthrottle},
+		{"cgroup_attach_task", p.obj.OsdiagCgroupAttach},
+		{"cgroup_transfer_tasks", p.obj.OsdiagCgroupAttach},
+		{"sched_cfs_throttle", p.obj.OsdiagCfsThrottle},
+	} {
+		l, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: hook.name, Program: hook.prog})
 		if errors.Is(err, syscall.ENOENT) {
+			if hook.name == "cgroup_transfer_tasks" {
+				continue
+			}
 			return nil
 		}
-		return fmt.Errorf("attach sched_cfs_throttle: %w", err)
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", hook.name, err)
+		}
+		links = append(links, l)
 	}
-	p.links = append(p.links, end, start)
 	if err := p.obj.CfsAttachNs.Put(uint32(0), uint64(monoNS())); err != nil {
 		return err
 	}
-	id, err := readTask(0, p.procTarget)
-	if err != nil {
-		return err
-	}
+	p.links = append(p.links, links...)
 	p.cfsTGID, p.cfsGroups = id.tgid, groups
 	return nil
 }
@@ -102,10 +119,10 @@ func (p *Probe) cfsOpenAt(endUS int64) (map[cfsStart]bool, error) {
 	return open, it.Err()
 }
 
-func (p *Probe) cfsEvidence(cpu uint32, start, end int64) diagnose.Evidence {
+func (p *Probe) cfsEvidence(group uint64, cpu uint32, start, end int64) diagnose.Evidence {
 	return diagnose.Evidence{
 		Window: diagnose.Span{StartUS: start, EndUS: end},
-		Metric: diagnose.CFSThrottleSpan, Object: diagnose.Object{TGID: &p.cfsTGID, TID: &p.procTarget, CPU: &cpu},
+		Metric: diagnose.CFSThrottleSpan, Object: diagnose.Object{CgroupID: &group, TGID: &p.cfsTGID, TID: &p.procTarget, CPU: &cpu},
 		Value: end - start, Unit: "us", Samples: 1,
 		Sources: []string{"sched:sched_cfs_throttle", "sched:sched_cfs_unthrottle"},
 	}
@@ -117,6 +134,7 @@ func (p *Probe) cfsEvidence(cpu uint32, start, end int64) diagnose.Evidence {
 func (p *Probe) cfsWindow(window diagnose.Span, open map[cfsStart]bool, pending *pendingEvents, counters *qualityCounters) []diagnose.Evidence {
 	relative := func(ns uint64) int64 { return int64(ns/1000) - p.OriginUS }
 	type prefixKey struct {
+		group uint64
 		cpu   uint32
 		start int64
 	}
@@ -124,7 +142,7 @@ func (p *Probe) cfsWindow(window diagnose.Span, open map[cfsStart]bool, pending 
 	addPrefix := func(s cfsStart) {
 		start := max(relative(s.ns), window.StartUS)
 		if start < window.EndUS {
-			prefixes[prefixKey{s.cpu, start}] = true
+			prefixes[prefixKey{s.group, s.cpu, start}] = true
 		}
 	}
 	for _, records := range [][]cfsSpan{pending.cfs, p.cfsClosed} {
@@ -145,10 +163,10 @@ func (p *Probe) cfsWindow(window diagnose.Span, open map[cfsStart]bool, pending 
 	pending.cfsDropped = dropped
 	var evidence []diagnose.Evidence
 	for _, s := range ready {
-		evidence = append(evidence, p.cfsEvidence(s.cpu, relative(s.ns), relative(s.endNS)))
+		evidence = append(evidence, p.cfsEvidence(s.group, s.cpu, relative(s.ns), relative(s.endNS)))
 	}
 	for k := range prefixes {
-		evidence = append(evidence, p.cfsEvidence(k.cpu, k.start, window.EndUS))
+		evidence = append(evidence, p.cfsEvidence(k.group, k.cpu, k.start, window.EndUS))
 	}
 	sort.Slice(evidence, func(i, j int) bool {
 		a, b := evidence[i], evidence[j]
@@ -158,7 +176,10 @@ func (p *Probe) cfsWindow(window diagnose.Span, open map[cfsStart]bool, pending 
 		if a.Window.StartUS != b.Window.StartUS {
 			return a.Window.StartUS < b.Window.StartUS
 		}
-		return a.Window.EndUS < b.Window.EndUS
+		if a.Window.EndUS != b.Window.EndUS {
+			return a.Window.EndUS < b.Window.EndUS
+		}
+		return *a.Object.CgroupID < *b.Object.CgroupID
 	})
 	return evidence
 }
@@ -171,6 +192,7 @@ func (p *Probe) readCFSCounters() (schedCfsCounts, error) {
 	}
 	for _, n := range counts {
 		sum.LostEvents += n.LostEvents
+		sum.Migrations += n.Migrations
 		sum.MapFull += n.MapFull
 		sum.MissingPair += n.MissingPair
 	}

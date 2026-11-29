@@ -28,13 +28,16 @@ def main():
         size += len(reply)
         ends.append(size)
 
+    measure_s = int(os.environ.get("OSDIAG_REDIS_SECONDS", "3"))
+    if measure_s <= 0:
+        raise ValueError("OSDIAG_REDIS_SECONDS must be positive")
     start = stop = None
     finished = False
 
     def measure(_signum, _frame):
         nonlocal start, stop
         start = time.monotonic_ns()
-        stop = start + 3_000_000_000
+        stop = start + measure_s * 1_000_000_000
 
     def finish(_signum, _frame):
         nonlocal finished
@@ -77,7 +80,7 @@ def main():
                                       commands=["PING", "SET", "GET"], key="k", value_bytes=len(value),
                                       pipeline=len(ends), affinity=sorted(os.sched_getaffinity(0))),
                           start_monotonic_ns=start, end_monotonic_ns=stop,
-                          histogram_us=sorted(histogram.items()), requests=total, req_s=round(total / 3, 1),
+                          histogram_us=sorted(histogram.items()), requests=total, req_s=round(total / measure_s, 1),
                           p50=percentile(50), p95=percentile(95), p99=percentile(99))))
 
 

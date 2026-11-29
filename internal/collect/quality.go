@@ -17,7 +17,7 @@ type qualityCounters struct {
 func (p *Probe) readQuality() (qualityCounters, error) {
 	c, err := p.readProbeCounters()
 	if err == nil {
-		c.context = p.readCPUContext()
+		c.context = p.readCPUContext(c.cfs.Migrations)
 	}
 	return c, err
 }
