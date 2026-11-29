@@ -18,8 +18,8 @@
   - 在 `throttle_cfs_rq()` 完成 `cfs_rq->throttled = 1` 与 `cfs_rq->throttled_clock` 更新后，用静态分支 `trace_sched_cfs_throttle_enabled()` 保护发射节流事件（未挂载时为 `NOP`）；
   - 在 `unthrottle_cfs_rq()` 跳过 openEuler 独立的 `CONFIG_QOS_SCHED`（`QOS_THROTTLED`）路径并释放 `cfs_b->lock` 后发射解除节流事件，保证与 `throttle_cfs_rq()` 严格 1:1 配对；
   - `cfs_rq_cgroup_id()` 在 `#ifdef CONFIG_CGROUPS` 下返回 `cgroup_id(cfs_rq->tg->css.cgroup)`。
-- **成员归属与迁组保护（无需扩充内核补丁）**：采集器同时挂载内核已有的 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`），按 `target_tid` 与 `cfs_target_tgid`（处理 `threadgroup=true` 整进程迁移）记录窗内及边界迁组计数，并在每条 `cfs_throttle_span` 证据中保留 `object.cgroup_id`。即使目标线程在窗口内发生 `A→B→A` 往返迁组（起止端点均为 `A`），也会将 `cgroup` 质量域标为 `unavailable / cgroup_membership_changed` 并拒判 `cgroup_unverified`。
-  - 真实 `6.6.0.osdiag` 往返迁组复现脚本与归档：[scripts/verify_olk66_aba_migration.sh](../scripts/verify_olk66_aba_migration.sh)、[olk66_aba_migration.jsonl](../testdata/recordings/olk66_aba_migration.jsonl)（窗 2 对非主线程整进程 `A→B→A` 迁组准确拒判 `cgroup_unverified`，且原始节流证据保留 `cgroup_id: 2837`；窗 3 恢复正常多因拆分）。
+- **成员归属与迁组保护（无需扩充内核补丁）**：采集器同时挂载内核已有的 `cgroup:cgroup_attach_task`（及 `cgroup_transfer_tasks`），按 `target_tid` 与 `cfs_target_tgid`（处理 `threadgroup=true` 整进程迁移）记录窗内及边界迁组计数，并在每条 `cfs_throttle_span` 证据中保留 `object.cgroup_id`。即使目标线程在窗口内发生 `A→B→A` 往返迁组（起止端点均为 `A`），也会将 `cgroup` 质量域标为 `unavailable / cgroup_membership_changed`（附窗口迁组增量 `migrations`）并拒判 `cgroup_unverified`；若迁组落在窗口 cutoff 边界，collector 边界保护会将相邻两窗保守拒判为 `quality_unavailable`。
+  - 真实 `6.6.0.osdiag` 往返迁组复现脚本与归档：[scripts/verify_olk66_aba_migration.sh](../scripts/verify_olk66_aba_migration.sh)、[olk66_aba_migration.jsonl](../testdata/recordings/olk66_aba_migration.jsonl)（目标 TGID 1795 / 非主线程 TID 1806；窗 2 记录 `migrations: 2` 准确拒判 `cgroup_unverified`，原始节流证据保留 `cgroup_id: 2936`；窗 3 恢复 `multiple_supported_causes`，CFS 449,334 µs + CPU 369,974 µs）。
 
 ## 3. 双模式自动适配与同一窗口三项分解
 
@@ -37,8 +37,8 @@ $$W = (W \cap T) \;\dot\cup\; ((W \setminus T) \cap R) \;\dot\cup\; ((W \setminu
 
 ## 4. 原生 openEuler 24.03 LTS ARM64 实机 A/B 对照结果
 
-实验环境：Apple Virtualization.framework HVF 虚拟机（4 vCPU、4 GiB RAM、cgroup v2 `cgroup2fs`），两套内核各运行 1 轮 5 阶段实验（共 42 窗 = 32 正式窗 + 10 预热窗；客户端实测时长与正式窗数严格对齐：B 阶段 4 秒，其余阶段 3 秒），完整构建身份写入归档内 `stock/manifest.json` 与 `patched/manifest.json`：
-- **共用二进制 SHA-256**：`783b0d8372d9a1bcdf71d894902efd104da5d96ec58ad889248971c77ed21ba3`（注：本次归档复采锁定该构建，随后合入前端关系评分与文档同步）
+实验环境：Apple Virtualization.framework HVF 虚拟机（4 vCPU、4 GiB RAM、cgroup v2 `cgroup2fs`），两套内核各运行 1 轮 5 阶段实验（共 42 窗 = 32 正式窗 + 10 预热窗；客户端实测时长与正式窗数严格对齐：B 阶段 4 秒，其余阶段 3 秒）。构建追溯元数据写入归档内 `stock/manifest.json` 与 `patched/manifest.json`（补丁文件 SHA 可对仓库实体直接复算；二进制、内核镜像与内核配置实体未随 git 打包，两侧 manifest 记录的一致 SHA 与二进制内嵌 Go VCS 元数据用于身份核验）：
+- **共用静态二进制（干净提交构建）**：`dist/osdiag-linux-arm64` SHA-256 `25fd4d06a6fd0df877e3060756bb29d33bf9c1b48ff745cdfbc7d1cf71a51e85`，内嵌 `.go.buildinfo` 锁定 `binary_vcs_revision = 0a1ae54de5ed0b214f80a98dd75329526dc35e93`、`binary_vcs_modified = false`（对应 `git_tree = f8d5fc08b4a87092134f84ee9ac16d3c84b8f81b`、`git_dirty = false`）
 - **原版内核**：`6.6.0-28.0.0.34.oe2403.aarch64`（镜像 SHA-256 `daa70551...`，配置 SHA-256 `84fc0220...`，GCC 12.3.1 openEuler，`doctor.cfs_throttle = "fallback"`）
 - **补丁内核**：`6.6.0.osdiag`（基线 `6.6.0-28.0.0.34.oe2403` + 补丁 SHA-256 `4f8dbd32...`，镜像 SHA-256 `1e05f3ed...`，配置 SHA-256 `ed9f453f...`，同 GCC 12.3.1 工具链，含 4.8 MiB `/sys/kernel/btf/vmlinux`，`doctor.cfs_throttle = "available"`）
 
@@ -47,28 +47,28 @@ $$W = (W \cap T) \;\dot\cup\; ((W \setminus T) \cap R) \;\dot\cup\; ((W \setminu
 
 | 阶段（客户端时长） | 工况（父组 `cpu.max` / 干扰核） | 客户端 P99（原版 / 补丁） | 原版 `6.6.0-28` 正式窗判定与均值（`fallback`） | 补丁版 `6.6.0.osdiag` 正式窗判定与均值（`available`） |
 |---|---|---:|---|---|
-| `A_pure_cpu` (3s) | `max 100000` / 同核 CPU 1 | 4,100 / 4,074 µs | 3/3 `cpu_contention`<br>`cpu=844.8 ms`, `cfs=0` | 3/3 `cpu_contention`<br>`cpu=847.1 ms`, `cfs=0` |
-| `B_pure_quota25` (4s) | `25000 100000` / 异核 CPU 2 | 72,410 / 72,731 µs | **4/4 保守拒判 `insufficient_coverage`**<br>`sys=1.98 ms`（0/4 误报 `slow_syscall`） | **4/4 精确归因 `cgroup_throttle`**<br>`cfs=701.4 ms`, `sys=0.24 ms` |
-| `C_mixed_quota10_both` (3s) | `10000 100000` / 同核 CPU 1 | 39,995 / 31,743 µs | 3/3 单因 `cpu_contention`（`cpu=888.5 ms`，扣除配额预算后仍越线，但无第二链证据） | **3/3 `multiple_supported_causes` 双因拆分**<br>`cfs=236.1 ms` + `cpu=635.0 ms` |
-| `D_mixed_quota5_heavy` (3s) | `5000 100000` / 同核 CPU 1 | 72,014 / 71,981 µs | 3/3 单因 `cpu_contention`（`cpu=939.4 ms`，无第二链证据） | **3/3 `multiple_supported_causes` 双因拆分**<br>`cfs=572.7 ms` + `cpu=320.3 ms` |
-| `E_relax_quota` (3s) | 放宽回 `max 100000` / 同核 CPU 1 | 5,063 / 4,031 µs | 3/3 `cpu_contention`<br>`cpu=837.9 ms`, `cfs=0` | 3/3 `cpu_contention`<br>`cpu=854.7 ms`, `cfs=0` |
+| `A_pure_cpu` (3s) | `max 100000` / 同核 CPU 1 | 4,052 / 4,047 µs | 3/3 `cpu_contention`<br>`cpu=847.7 ms`, `cfs=0` | 3/3 `cpu_contention`<br>`cpu=849.6 ms`, `cfs=0` |
+| `B_pure_quota25` (4s) | `25000 100000` / 异核 CPU 2 | 72,676 / 72,598 µs | **4/4 保守拒判 `insufficient_coverage`**<br>`sys=0.30 ms`（0/4 误报 `slow_syscall`） | **4/4 精确归因 `cgroup_throttle`**<br>`cfs=670.1 ms`, `sys=0.30 ms` |
+| `C_mixed_quota10_both` (3s) | `10000 100000` / 同核 CPU 1 | 35,588 / 31,996 µs | 3/3 单因 `cpu_contention`（`cpu=864.6 ms`，扣除配额预算后仍越线，但无第二链证据） | **3/3 `multiple_supported_causes` 双因拆分**<br>`cfs=258.7 ms` + `cpu=629.6 ms` |
+| `D_mixed_quota5_heavy` (3s) | `5000 100000` / 同核 CPU 1 | 71,892 / 71,801 µs | 3/3 单因 `cpu_contention`（`cpu=945.5 ms`，无第二链证据） | **3/3 `multiple_supported_causes` 双因拆分**<br>`cfs=631.8 ms` + `cpu=313.7 ms` |
+| `E_relax_quota` (3s) | 放宽回 `max 100000` / 同核 CPU 1 | 4,060 / 4,057 µs | 3/3 `cpu_contention`<br>`cpu=848.1 ms`, `cfs=0` | 3/3 `cpu_contention`<br>`cpu=850.1 ms`, `cfs=0` |
 
-### 同一窗口精确分解实算（补丁版各阶段第 1 正式窗）
+### 同一窗口精确分解实算（补丁版各阶段第 1 正式窗，按窗截断）
 
 | 阶段（单窗） | $W$（目标 runnable） | $W \cap T$（CFS 节流） | $(W \setminus T) \cap R$（解冻同核竞争） | $(W \setminus T) \setminus R$（未解释余量） | $\cup T$（组节流区间） | `cpu.stat` `throttled_usec` |
 |---|---:|---:|---:|---:|---:|---:|
-| `B_pure_quota25` 窗 1 | 703,982 µs | 702,649 µs | 0 µs | 1,333 µs | 723,353 µs | 725,836 µs |
-| `C_mixed_quota10_both` 窗 1 | 874,256 µs | 238,219 µs | 636,037 µs | 0 µs | 258,806 µs | 254,416 µs |
-| `D_mixed_quota5_heavy` 窗 1 | 895,759 µs | 571,183 µs | 324,576 µs | 0 µs | 621,005 µs | 628,619 µs |
+| `B_pure_quota25` 窗 1 | 671,562 µs | 670,348 µs | 0 µs | 1,214 µs | 723,640 µs | 722,796 µs |
+| `C_mixed_quota10_both` 窗 1 | 889,167 µs | 259,892 µs | 629,275 µs | 0 µs | 260,093 µs | 259,881 µs |
+| `D_mixed_quota5_heavy` 窗 1 | 946,030 µs | 633,328 µs | 312,702 µs | 0 µs | 633,539 µs | 633,302 µs |
 
 ## 5. 同补丁内核（`6.6.0.osdiag`）探针开关 4 轮交替开销实测
 
-为避免将原版与补丁内核的构建差异混同为探针开销，在**同一 `6.6.0.osdiag` 内核**的 10% 配额 + 同核竞争混部负载下，执行 4 轮交替（`off` / `exact_on`，每轮 3 秒，归档见 [olk66-exact-overhead-arm64.json](../testdata/evaluation/olk66-exact-overhead-arm64.json)）：
+为避免将原版与补丁内核的构建差异混同为探针开销，在**同一 `6.6.0.osdiag` 内核**的 10% 配额 + 同核竞争混部负载下，通过可复现脚本 [scripts/bench_olk66_exact_overhead.sh](../scripts/bench_olk66_exact_overhead.sh) 使用同一干净提交二进制（`0a1ae54`）执行 4 对交替试验（`off` / `exact_on`，每轮 3 秒；每轮 `exact_on` 均校验 `observer_windows == 4`、`cfs_throttle_ok_windows == 3`、`observer_exit_code == 0` 及退出后 BPF 零残留，归档见 [olk66-exact-overhead-arm64.json](../testdata/evaluation/olk66-exact-overhead-arm64.json)）：
 
-| 模式（4 轮） | 吞吐（req/s，4 轮值 / 均值） | 客户端 P99（µs，4 轮值 / 均值） |
+| 模式（4 对） | 吞吐（req/s，4 轮值 / 均值） | 客户端 P99（µs，4 轮值 / 均值） |
 |---|---|---|
-| `off`（关闭 `osdiag`） | 524,288 / 535,552 / 547,840 / 539,648（均值 **536,832.0**） | 36,518 / 36,010 / 35,850 / 35,909（均值 **36,071.8**） |
-| `exact_on`（开启定向 + CFS 精确探针，`--no-stack`） | 526,336 / 524,288 / 538,624 / 544,768（均值 **533,504.0**，**-0.62%**） | 39,698 / 39,652 / 35,974 / 35,743（均值 **37,766.8**，**+4.70%**） |
+| `off`（关闭 `osdiag`） | 578,560 / 575,488 / 579,584 / 585,728（均值 **579,840.0**） | 31,690 / 31,833 / 27,997 / 27,937（均值 **29,864.25**） |
+| `exact_on`（开启定向 + CFS 精确探针，`--no-stack`） | 565,248 / 572,416 / 577,536 / 576,512（均值 **572,928.0**，**-1.19%**） | 31,996 / 31,853 / 31,641 / 31,769（均值 **31,814.75**，**+6.53%**） |
 
-- 四轮吞吐均值变化 **-0.62%**，区间高度重叠；P99 均值 +4.70%（后两轮 35.97 / 35.74 ms 低于 `off` 首轮 36.52 ms，波动落在 100 ms CFS 周期的调度量化粒度内）。
+- 在该负载和配置下，4 对各 3 秒试验的吞吐均值变化为 **-1.19%**（配对差 `-13,312 / -3,072 / -2,048 / -9,216 req/s`），P99 均值变化为 **+6.53%**（配对差 `+306 / +20 / +3,644 / +3,832 µs`）；这是有限样本的点估计，波动来源尚未分离。
 - 当前补丁内核实机 A/B 与开销数据均基于原生 ARM64 openEuler 24.03（`6.6.0.osdiag`），x86_64 侧已完成补丁 `fair.o`/`core.o` 编译核验与原版 6.6 双架构验收，补丁版 x86_64 实机启动留作后续加分扩展。

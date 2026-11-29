@@ -15,12 +15,18 @@ bin="dist/osdiag-linux-$arch"
 tmp=$(mktemp -d build/olk66-exact-overhead.XXXXXX)
 cg=$(mktemp -d /sys/fs/cgroup/osdiag-ovh.XXXXXX)
 target= peer= client= obs=
-stop_p() { [[ -n ${1:-} ]] && { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }; }
+stop_p() {
+    if [[ -n ${1:-} ]]; then
+        kill "$1" 2>/dev/null || true
+        wait "$1" 2>/dev/null || true
+    fi
+}
 cleanup() {
     stop_p "$obs"; stop_p "$client"; stop_p "$peer"; stop_p "$target"
     for d in "$cg/limited/worker" "$cg/limited" "$cg/peer" "$cg"; do
         [[ -d $d ]] && rmdir "$d" 2>/dev/null || true
     done
+    [[ -n ${tmp:-} && -d $tmp ]] && rm -rf "$tmp" || true
 }
 trap cleanup EXIT
 

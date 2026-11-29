@@ -152,11 +152,11 @@
 
 - **内核改动点与成员归属保护**（[0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch](../kernel/patches/0001-sched-fair-add-cfs-bandwidth-throttle-tracepoints.patch)）：在精确匹配的 `6.6.0-28.0.0.34.oe2403` 源码树中修改 `include/trace/events/sched.h` 与 `kernel/sched/fair.c`，在 `throttle_cfs_rq()` / `unthrottle_cfs_rq()`（跳过 openEuler 独立的 `QOS_THROTTLED` 路径并在 `cfs_b->lock` 外）新增两个静态 `TRACE_EVENT`：`sched:sched_cfs_throttle` 与 `sched:sched_cfs_unthrottle`（未挂载时通过静态分支 `NOP` 跳过）；同时挂载内核已有 `cgroup:cgroup_attach_task` 跟踪目标线程及整进程迁组并在证据中保留 `object.cgroup_id`，防止窗内 `A→B→A` 迁组误归因（真实 `6.6.0.osdiag` 往返迁组归档见 `testdata/recordings/olk66_aba_migration.jsonl`）。
 - **双模式兼容与同一窗口三项分解**：同一份静态二进制启动时自动探测——原版内核回退 `fallback`（从独立 `slow_syscall` 中扣除全部已知 `runnable` 等待，消除纯配额误报）；补丁内核启用 `available` 精确模式，按同一窗口内的恒等式 $W = (W \cap T) \;\dot\cup\; ((W \setminus T) \cap R) \;\dot\cup\; ((W \setminus T) \setminus R)$ 拆分 `cpu.cfs_throttle.v1` 与 `cpu.same_core.v1`。
-- **原版 `6.6.0-28` vs 补丁版 `6.6.0.osdiag` 同机 Redis 7.2 实测**（详见 [olk66-cfs-throttle.md](olk66-cfs-throttle.md)，含双侧 `manifest.json` 的证据归档 `testdata/evaluation/olk66-cfs-throttle-ab-arm64.tar.gz`，客户端时长与正式窗数严格对齐）：
-  * `B_pure_quota25`（4s，25% 父组配额 + 异核干扰，P99 72.4 / 72.7 ms）：原版 **4/4 保守拒判 `insufficient_coverage`**（0/4 误报 `slow_syscall`）→ 补丁版 **4/4 精确归因 `cgroup_throttle`**（均 701.4 ms，单窗 1：`703,982 = 702,649 + 0 + 1,333 µs`）；
-  * `C_mixed_quota10_both`（3s，10% 配额 + 同核干扰）与 `D_mixed_quota5_heavy`（3s，5% 配额 + 同核干扰）：原版 3/3 单因 `cpu_contention`（无第二链证据）→ 补丁版 **3/3 `multiple_supported_causes` 双因精确拆分**（C 窗 1：`874,256 = 238,219 + 636,037 µs`；D 窗 1：`895,759 = 571,183 + 324,576 µs`）；
-  * `E_relax_quota`（放宽父组配额）：P99 回落至 4.0–5.1 ms，`cfs` 归零，两套内核均恢复 `3/3 cpu_contention`；全部 42 窗回放逐字节一致、退出后 BPF 零残留。
-  * **同补丁内核 4 轮交替开销对照**（`testdata/evaluation/olk66-exact-overhead-arm64.json`）：同一 `6.6.0.osdiag` 内核 10% 混部下，`off` vs `exact_on` 吞吐均值变化 **-0.62%**（536,832 vs 533,504 req/s），P99 均值 36.1 vs 37.8 ms（+4.70%，与 100 ms CFS 周期调度波动重叠）。
+- **原版 `6.6.0-28` vs 补丁版 `6.6.0.osdiag` 同机 Redis 7.2 实测**（详见 [olk66-cfs-throttle.md](olk66-cfs-throttle.md)，使用干净提交 `0a1ae54` 构建且内嵌 `vcs.modified=false` 的静态二进制 `25fd4d06...`，含双侧 `manifest.json` 的证据归档 `testdata/evaluation/olk66-cfs-throttle-ab-arm64.tar.gz`，客户端时长与正式窗数严格对齐）：
+  * `B_pure_quota25`（4s，25% 父组配额 + 异核干扰，P99 72.7 / 72.6 ms）：原版 **4/4 保守拒判 `insufficient_coverage`**（0/4 误报 `slow_syscall`）→ 补丁版 **4/4 精确归因 `cgroup_throttle`**（均 670.1 ms，单窗 1：`671,562 = 670,348 + 0 + 1,214 µs`）；
+  * `C_mixed_quota10_both`（3s，10% 配额 + 同核干扰）与 `D_mixed_quota5_heavy`（3s，5% 配额 + 同核干扰）：原版 3/3 单因 `cpu_contention`（无第二链证据）→ 补丁版 **3/3 `multiple_supported_causes` 双因精确拆分**（C 窗 1：`889,167 = 259,892 + 629,275 + 0 µs`；D 窗 1：`946,030 = 633,328 + 312,702 + 0 µs`）；
+  * `E_relax_quota`（放宽父组配额）：P99 回落至 4.06 ms，`cfs` 归零，两套内核均恢复 `3/3 cpu_contention`；全部 42 窗回放逐字节一致、退出后 BPF 零残留。
+  * **同补丁内核 4 对交替开销对照**（复现脚本 `scripts/bench_olk66_exact_overhead.sh`，归档 `testdata/evaluation/olk66-exact-overhead-arm64.json`）：同一 `6.6.0.osdiag` 内核 10% 混部下，`off` vs `exact_on` 4 对各 3 秒试验吞吐均值变化 **-1.19%**（579,840 vs 572,928 req/s），P99 均值变化 **+6.53%**（29.86 vs 31.81 ms）；这是有限样本的点估计，波动来源尚未分离。
 
 ---
 

@@ -32,7 +32,7 @@ $$W = (W \cap T) \;\dot\cup\; ((W \setminus T) \cap R) \;\dot\cup\; ((W \setminu
 
 - 其中 $W \cap T$ 是目标线程实际受 CFS 冻结的等待，$((W \setminus T) \cap R)$ 是解冻后同核竞争等待，$((W \setminus T) \setminus R)$ 是尚未被同核运行片段解释的 runnable 余量。注意区分三个语义不同的量：目标冻结等待 `W ∩ T`、组级原始节流区间 `union(T)`、以及 cgroup `cpu.stat` 累计增量 `throttled_usec`。
 - **纯 25% 配额（异核）**：原版扣除 runnable 后保守拒判（`insufficient_coverage`），补丁内核直接归因 `cgroup_throttle`（`cpu.cfs_throttle.v1`）。
-- **10% / 5% 混部（同核）**：补丁内核在同一窗口内将 `W` 精确拆成 `cpu.cfs_throttle.v1` 与解冻后 `cpu.same_core.v1`（例如补丁版 5% 混部单窗 `888,021 = 577,787 + 310,234 µs`），双因越线判 `multiple_supported_causes`。
+- **10% / 5% 混部（同核）**：补丁内核在同一窗口内将 `W` 精确拆成 `cpu.cfs_throttle.v1` 与解冻后 `cpu.same_core.v1`（例如补丁版 5% 混部第 1 正式窗 `946,030 = 633,328 + 312,702 + 0 µs`），双因越线判 `multiple_supported_causes`。
 - **放宽配额恢复**：解除父组 `cpu.max` 后 P99 回落，节流归零，两套内核均恢复 `cpu_contention`。
 
 ## 思考题与反例练习（含参考答案）
