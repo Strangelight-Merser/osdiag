@@ -143,14 +143,19 @@ func replay(args []string, out io.Writer) error {
 	defer f.Close()
 	decoder, encoder := json.NewDecoder(f), json.NewEncoder(out)
 	for i := 1; ; i++ {
-		var facts diagnose.Facts
-		err = decoder.Decode(&facts)
+		var row struct {
+			diagnose.Facts
+			Reasons         []string        `json:"reasons"`
+			RejectionScopes json.RawMessage `json:"rejection_scopes"`
+		}
+		err = decoder.Decode(&row)
 		if err == io.EOF && i > 1 {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("decode recording %d: %w", i, err)
 		}
+		facts := row.Facts
 		if code := diagnose.ValidateHeader(facts); code != "" {
 			return fmt.Errorf("record %d: %s (schema_version=%d, ruleset=%q, origin=%q)", i, code, facts.SchemaVersion, facts.Ruleset, facts.Origin)
 		}
@@ -161,6 +166,12 @@ func replay(args []string, out io.Writer) error {
 		case "text":
 			_, err = io.WriteString(out, diagnose.RenderWindowText(report))
 		default:
+			// Older quality-rejected reports predate rejection_scopes. Preserve
+			// their JSON shape when replay reaches the same rejection again.
+			if row.RejectionScopes == nil && len(row.Reasons) == 1 &&
+				len(report.Reasons) == 1 && row.Reasons[0] == report.Reasons[0] {
+				report.RejectionScopes = nil
+			}
 			err = encoder.Encode(report)
 		}
 		if err != nil {

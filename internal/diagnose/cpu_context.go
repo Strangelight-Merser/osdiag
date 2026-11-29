@@ -58,6 +58,10 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 		sort.Strings(r.EvidenceIDs)
 		return r.reject(reason)
 	}
+	unverified := func(scope string, ids ...string) Report {
+		r.RejectionScopes = []string{scope}
+		return reject(scope+"_unverified", ids...)
+	}
 	cores := map[uint32]bool{}
 	for _, s := range support {
 		for core := range s.occupancy.cores {
@@ -68,7 +72,11 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 	irq := map[uint32]int64{}
 	var quotaIDs, irqIDs []string
 	high := false
+	hasIRQTime := false
 	for _, e := range r.Evidence {
+		if e.Metric == IRQTime {
+			hasIRQTime = true
+		}
 		switch {
 		case e.Metric == CgroupThrottled && owned(r.Victim, e.Object):
 			quota = addBudget(quota, e.Value)
@@ -81,6 +89,20 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 		case e.Metric == CPUExposure && cores[*e.Object.CPU] && e.Value >= 100:
 			high = true
 			irqIDs = append(irqIDs, e.ID)
+		}
+	}
+	if hasIRQTime {
+		found := false
+		for _, q := range r.DataQuality {
+			if q.Scope == "cpu_accounting" {
+				found = true
+				if r.Origin == "kernel_run" && q.CounterReads == nil {
+					return unverified(q.Scope)
+				}
+			}
+		}
+		if !found {
+			return unverified("cpu_accounting")
 		}
 	}
 	if quota > 0 && canOverturn(support, required, quota, nil) {
@@ -98,7 +120,7 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 	for _, q := range r.DataQuality {
 		if q.CounterReads == nil {
 			if r.Origin == "kernel_run" && (q.Scope == "cpu_accounting" || q.Scope == "cgroup") {
-				return reject(q.Scope + "_unverified")
+				return unverified(q.Scope)
 			}
 			continue
 		}
@@ -115,15 +137,15 @@ func guardCPU(r Report, support []cpuSupport, required int) Report {
 			irq[core] = addBudget(irq[core], irqGap)
 		}
 		if canOverturn(support, required, quota, irq) {
-			return reject("cpu_accounting_unverified", append(quotaIDs, irqIDs...)...)
+			return unverified("cpu_accounting", append(quotaIDs, irqIDs...)...)
 		}
 	}
 	if quotaGap > 0 && canOverturn(support, required, addBudget(quota, quotaGap), irq) {
-		return reject("cgroup_unverified", append(quotaIDs, irqIDs...)...)
+		return unverified("cgroup", append(quotaIDs, irqIDs...)...)
 	}
 	for _, q := range r.DataQuality {
 		if (q.Scope == "cgroup" || q.Scope == "cpu_accounting") && q.Status != "ok" {
-			return reject(q.Scope + "_unverified")
+			return unverified(q.Scope)
 		}
 	}
 	return r
